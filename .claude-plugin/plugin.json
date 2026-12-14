@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "anode",
+  "displayName": "Anode background Windows desktop",
+  "version": "0.11.5",
+  "description": "Background computer use on Windows for AI agents: GUI automation, screenshots and app testing.",
+  "author": {
+    "name": "skulitom",
+    "url": "https://github.com/skulitom"
+  },
+  "homepage": "https://github.com/skulitom/Anode#readme",
+  "repository": "https://github.com/skulitom/Anode",
+  "license": "MIT",
+  "icon": "assets/anode-512.png",
+  "keywords": [
+    "windows",
+    "desktop-automation",
+    "ui-automation",
+    "gui-testing",
+    "screenshots",
+    "computer-use",
+    "background-computer-use",
+    "background-desktop",
+    "mcp"
+  ],
+  "mcpServers": {
+    "anode": {
+      "command": "anode",
+      "args": ["mcp"],
+      "timeout": 420000
+    }
+  }
+}

@@ -1,0 +1,32 @@
+# Build output
+bin/
+obj/
+dist/
+dist-lite/
+publish/
+artifacts/
+output/playwright/
+.playwright-cli/
+*.binlog
+
+# .NET
+*.user
+*.suo
+.vs/
+project.lock.json
+*.nupkg
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Logs / local state
+*.log
+%LOCALAPPDATA%/
+
+# Python bytecode from assets/make-assets.py
+__pycache__/
+
+# claude plugin eval output
+evals/results/
