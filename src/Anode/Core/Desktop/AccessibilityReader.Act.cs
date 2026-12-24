@@ -27,7 +27,7 @@ internal static partial class AccessibilityReader
 
     private const int ResolveMaxVisited = 3000, ResolveMaxDepth = 25, ResolveMaxMs = 4000;
 
-    private static Resolution Resolve(AutomationElement root, Selector selector, int maxMatches, Dictionary<int, int> sessionCache)
+    private static Resolution Resolve(AutomationElement root, Selector selector, int maxMatches, Dictionary<int, int> sessionCache, int maxMs = ResolveMaxMs)
     {
         var cache = selector.TextContains is null ? IdentityMatchCache : TextMatchCache;
         var matches = new List<Match>();
@@ -41,7 +41,7 @@ internal static partial class AccessibilityReader
         var watch = Stopwatch.StartNew();
         while (queue.Count > 0)
         {
-            if (visited >= ResolveMaxVisited || watch.ElapsedMilliseconds >= ResolveMaxMs) { complete = false; break; }
+            if (visited >= ResolveMaxVisited || watch.ElapsedMilliseconds >= maxMs) { complete = false; break; }
             var current = queue.Dequeue();
             visited++;
             try
@@ -193,6 +193,201 @@ internal static partial class AccessibilityReader
         return false;
     }
 
+    private sealed class FocusWatchState : IDisposable
+    {
+        public required long Id { get; init; }
+        public required int[] ExpectedRuntimeId { get; init; }
+        public required uint SessionId { get; init; }
+        public required DateTime VerifiedUtc { get; init; }
+        public required AutomationFocusChangedEventHandler Handler { get; init; }
+        public readonly object Sync = new();
+        public bool Closed;
+        public int InFlight;
+        public int Drifted;
+        public readonly ManualResetEventSlim Drained = new(true);
+        public void Dispose() => Drained.Dispose();
+    }
+
+    private static FocusWatchState? _focusWatch;
+    private static long _nextFocusWatchId;
+    private static int _workerDirty;
+
+    /// <summary>True when a focus watch created by a verified start is still active in this session and recent.</summary>
+    internal static bool HasFreshFocusWatch(long watchId)
+    {
+        var state = Volatile.Read(ref _focusWatch);
+        if (watchId <= 0 || state is null || state.Id != watchId) return false;
+        lock (state.Sync) { if (state.Closed) return false; }
+        return state.SessionId == Session.ChildSession.CurrentSessionId()
+            && (DateTime.UtcNow - state.VerifiedUtc).TotalSeconds < 60;
+    }
+
+    /// <summary>True once after a focus-changed listener failed to unregister or drain cleanly, so the worker should be retired.</summary>
+    internal static bool ConsumeWorkerDirty() => Interlocked.Exchange(ref _workerDirty, 0) != 0;
+
+    private static (bool RemoveFailed, bool Drained) CloseWatch(FocusWatchState state)
+    {
+        bool removeFailed = false;
+        try { Automation.RemoveAutomationFocusChangedEventHandler(state.Handler); }
+        catch { removeFailed = true; }
+        lock (state.Sync) { state.Closed = true; }
+        bool drained = state.Drained.Wait(300);
+        if (drained) state.Dispose();
+        if (removeFailed || !drained) Volatile.Write(ref _workerDirty, 1);
+        return (removeFailed, drained);
+    }
+
+    /// <summary>Removes any active UIA focus-changed event handler on the worker's MTA thread.</summary>
+    internal static void ClearFocusWatch()
+    {
+        var previous = Interlocked.Exchange(ref _focusWatch, null);
+        if (previous is not null) CloseWatch(previous);
+    }
+
+    private static bool FocusedMatches(int[] expectedRuntimeId)
+    {
+        if (expectedRuntimeId.Length == 0) return false;
+        AutomationElement? focused;
+        try { focused = AutomationElement.FocusedElement; }
+        catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException) { return false; }
+        if (focused is null) return false;
+        try { VerifyElementSession(focused.Current.ProcessId, new Dictionary<int, int>()); }
+        catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException) { return false; }
+        int[]? focusedId = RuntimeId(focused);
+        return focusedId is { Length: > 0 } && focusedId.SequenceEqual(expectedRuntimeId);
+    }
+
+    /// <summary>
+    /// Tracks keyboard focus on one resolved control's exact RuntimeId across a control-bound typing step:
+    /// start resolves uniquely and installs a UIA focus-changed handler; check verifies neither observed drift
+    /// nor current focus movement occurred; stop unregisters, waits for in-flight callbacks to drain, and verifies once more.
+    /// </summary>
+    public static JsonObject FocusWatch(JsonObject request)
+    {
+        string phase = request.Str("phase") ?? throw new ArgumentException("Missing focus watch phase.");
+        switch (phase)
+        {
+            case "start":
+            {
+                ClearFocusWatch();
+                var target = WindowTarget.FromJson(request.Obj("target") ?? throw new ArgumentException("Missing worker target."));
+                var handle = WindowAccess.Verify(target);
+                var root = AutomationElement.FromHandle(handle);
+                var selector = Selector.From(request.Obj("control") ?? throw new ArgumentException("Missing control selector."));
+                if (selector.Empty) return ActFail("invalid_selector", "not_started", "The control selector is empty.");
+                var sessionCache = new Dictionary<int, int>();
+                var (match, failure) = ResolveUnique(root, selector, sessionCache);
+                if (failure is not null) return failure;
+                int noText = 0;
+                var node = Describe(match!.Element, match.RuntimeId, match.Path, null, ref noText, sessionCache);
+                var summary = TargetSummary(node);
+                if (node.Bool("password") == true)
+                    return ActFail("password_control", "not_started", "Password controls require the user's direct interaction.", summary);
+                if (PreDispatchProblem(handle, request, summary) is { } blocked) return blocked;
+                if (match.RuntimeId.Length == 0)
+                    return ActFail("focus_unverified", "not_started", "The target control has no runtime identity, so focus cannot be tracked while typing.", summary);
+                if (!FocusedMatches(match.RuntimeId))
+                {
+                    var miss = ActOk("verified", summary);
+                    miss["focused"] = false;
+                    return miss;
+                }
+                int[] expectedId = match.RuntimeId.ToArray();
+                long id = Interlocked.Increment(ref _nextFocusWatchId);
+                FocusWatchState? state = null;
+                AutomationFocusChangedEventHandler handler = (sender, _) =>
+                {
+                    var s = state;
+                    if (s is null) return;
+                    lock (s.Sync)
+                    {
+                        if (s.Closed) return;
+                        s.InFlight++;
+                        s.Drained.Reset();
+                    }
+                    try
+                    {
+                        if (sender is not AutomationElement el) { Volatile.Write(ref s.Drifted, 1); return; }
+                        int[]? rid = RuntimeId(el);
+                        if (rid is null || rid.Length == 0 || !rid.SequenceEqual(s.ExpectedRuntimeId))
+                            Volatile.Write(ref s.Drifted, 1);
+                    }
+                    catch { Volatile.Write(ref s.Drifted, 1); }
+                    finally
+                    {
+                        lock (s.Sync)
+                        {
+                            if (--s.InFlight == 0) s.Drained.Set();
+                        }
+                    }
+                };
+                state = new FocusWatchState
+                {
+                    Id = id, ExpectedRuntimeId = expectedId, SessionId = Session.ChildSession.CurrentSessionId(),
+                    VerifiedUtc = DateTime.UtcNow, Handler = handler
+                };
+                try { Automation.AddAutomationFocusChangedEventHandler(handler); }
+                catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException)
+                {
+                    state.Dispose();
+                    return ActFail("focus_unverified", "not_started", $"Could not watch keyboard focus: {ex.Message}", summary);
+                }
+                // Drifted starts at 0 and only moves 0->1; never reset it after registration.
+                Volatile.Write(ref _focusWatch, state);
+                if (!FocusedMatches(expectedId) || Volatile.Read(ref state.Drifted) != 0)
+                {
+                    ClearFocusWatch();
+                    var miss = ActOk("verified", summary);
+                    miss["focused"] = false;
+                    return miss;
+                }
+                var ok = ActOk("verified", summary);
+                ok["focused"] = true;
+                ok["watchId"] = id;
+                return ok;
+            }
+            case "check":
+            {
+                long watchId = request["watchId"]?.GetValue<long>() ?? 0;
+                var state = Volatile.Read(ref _focusWatch);
+                bool active = false;
+                if (state is not null && state.Id == watchId) lock (state.Sync) { active = !state.Closed; }
+                if (!active)
+                    return new JsonObject { ["ok"] = true, ["effect"] = "verified", ["focused"] = false, ["reason"] = "watch_lost" };
+                if (Volatile.Read(ref state!.Drifted) != 0)
+                    return new JsonObject { ["ok"] = true, ["effect"] = "verified", ["focused"] = false, ["reason"] = "focus_drifted" };
+                bool stillFocused = FocusedMatches(state.ExpectedRuntimeId);
+                bool drifted = Volatile.Read(ref state.Drifted) != 0;
+                if (!stillFocused || drifted)
+                    return new JsonObject { ["ok"] = true, ["effect"] = "verified", ["focused"] = false, ["reason"] = drifted ? "focus_drifted" : "focus_moved" };
+                return new JsonObject { ["ok"] = true, ["effect"] = "verified", ["focused"] = true };
+            }
+            case "stop":
+            {
+                long watchId = request["watchId"]?.GetValue<long>() ?? 0;
+                var state = Interlocked.Exchange(ref _focusWatch, null);
+                if (state is null)
+                    return new JsonObject { ["ok"] = true, ["effect"] = "verified", ["focused"] = false, ["reason"] = "watch_lost" };
+                bool matched = state.Id == watchId;
+                // Unregister, fence new callbacks, and wait for in-flight callbacks before reading final Drifted.
+                var (removeFailed, drained) = CloseWatch(state);
+                if (!matched)
+                    return new JsonObject { ["ok"] = true, ["effect"] = "verified", ["focused"] = false, ["reason"] = "watch_lost" };
+                if (!drained)
+                    return new JsonObject { ["ok"] = true, ["effect"] = "verified", ["focused"] = false, ["reason"] = "watch_unverified" };
+                bool drifted = Volatile.Read(ref state.Drifted) != 0;
+                bool stillFocused = !drifted && FocusedMatches(state.ExpectedRuntimeId);
+                var done = new JsonObject { ["ok"] = true, ["effect"] = "verified", ["focused"] = stillFocused && !drifted };
+                if (drifted) done["reason"] = "focus_drifted";
+                else if (!stillFocused) done["reason"] = "focus_moved";
+                if (removeFailed) done["_recycleWorker"] = true;
+                return done;
+            }
+            default:
+                return ActFail("invalid_step", "not_started", $"Unknown focus watch phase '{phase}'.");
+        }
+    }
+
     /// <summary>One seat_act UIA step: invoke, set_value, set_toggle, select, expand, collapse, focus, point or focus_check.</summary>
     public static JsonObject ActStep(WindowTarget target, JsonObject request)
     {
@@ -213,10 +408,8 @@ internal static partial class AccessibilityReader
 
         if (step == "focus_check")
         {
-            var focused = AutomationElement.FocusedElement;
-            int[]? focusedId = focused is null ? null : RuntimeId(focused);
             var ok = ActOk("verified", summary);
-            ok["focused"] = focusedId is not null && focusedId.SequenceEqual(match.RuntimeId);
+            ok["focused"] = FocusedMatches(match.RuntimeId);
             return ok;
         }
         if (node.Bool("enabled") != true) return ActFail("target_disabled", "not_started", "The control is disabled.", summary);
@@ -398,8 +591,8 @@ internal static partial class AccessibilityReader
             try { handle = WindowAccess.Verify(target); }
             catch (InvalidOperationException ex) { return ActFail("window_closed", "failed", ex.Message); }
             var root = AutomationElement.FromHandle(handle);
-            long lookStart = watch.ElapsedMilliseconds;
-            var resolution = Resolve(root, selector, 2, new Dictionary<int, int>());
+            int remainingMs = (int)Math.Max(1, waitMs - watch.ElapsedMilliseconds);
+            var resolution = Resolve(root, selector, 2, new Dictionary<int, int>(), Math.Min(ResolveMaxMs, remainingMs));
             lastCount = resolution.Matches.Count;
             lastComplete = resolution.Complete;
             Match? unique = resolution.Matches.Count == 1 && resolution.Complete ? resolution.Matches[0] : null;
@@ -410,14 +603,16 @@ internal static partial class AccessibilityReader
                 _ => null
             };
             bool satisfied = state == "missing" ? resolution.Matches.Count == 0 && resolution.Complete : hit is not null;
-            if (satisfied && lookStart <= waitMs)
+            // Judge against completion time, so a slow search that finishes after waitMs never succeeds late.
+            long finishedAt = watch.ElapsedMilliseconds;
+            if (satisfied && finishedAt <= waitMs)
             {
                 var ok = ActOk("verified", hit is null ? null : CandidateSummary(hit));
                 ok["state"] = state;
-                ok["waitedMs"] = watch.ElapsedMilliseconds;
+                ok["waitedMs"] = finishedAt;
                 return ok;
             }
-            long left = waitMs - watch.ElapsedMilliseconds;
+            long left = waitMs - finishedAt;
             if (left <= 0)
             {
                 var timeout = ActFail(state != "missing" && lastCount > 1 ? "ambiguous_target" : "condition_timeout", "failed",

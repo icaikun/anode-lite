@@ -61,40 +61,51 @@ internal static class DesktopWorker
 
         using var mta = new DedicatedMtaExecutor();
         using var input = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8);
-        while (true)
+        try
         {
-            string? line = input.ReadLine();
-            if (line is null) return 0;
-            if (line.Length == 0) continue;
-
-            long reqId = 0;
-            JsonObject response;
-            try
+            while (true)
             {
-                if (line.Length > MaxRequestChars + 128)
-                    throw new ArgumentException("Worker request is too large.");
-                var envelope = JsonLine.Parse(line) ?? throw new ArgumentException("Invalid worker request.");
-                reqId = envelope["reqId"]?.GetValue<long>() ?? 0;
-                var request = envelope.Obj("request") ?? throw new ArgumentException("Missing worker request payload.");
-                if (request.Str("op") == "__quit")
+                string? line = input.ReadLine();
+                if (line is null) return 0;
+                if (line.Length == 0) continue;
+
+                long reqId = 0;
+                JsonObject response;
+                try
                 {
-                    var bye = JsonLine.Ok(new JsonObject { ["exiting"] = true });
-                    bye["reqId"] = reqId;
-                    output.WriteLine(bye.ToJsonString());
-                    return 0;
-                }
+                    if (line.Length > MaxRequestChars + 128)
+                        throw new ArgumentException("Worker request is too large.");
+                    var envelope = JsonLine.Parse(line) ?? throw new ArgumentException("Invalid worker request.");
+                    reqId = envelope["reqId"]?.GetValue<long>() ?? 0;
+                    var request = envelope.Obj("request") ?? throw new ArgumentException("Missing worker request payload.");
+                    if (request.Str("op") == "__quit")
+                    {
+                        var bye = JsonLine.Ok(new JsonObject { ["exiting"] = true });
+                        bye["reqId"] = reqId;
+                        output.WriteLine(bye.ToJsonString());
+                        return 0;
+                    }
 
-                // Re-verify child-session binding on every request within a bounded handshake budget.
-                Seat.SeatHost.VerifyCurrentSession(2500);
-                var result = mta.Invoke(() => Execute(request));
-                response = JsonLine.Ok(result);
+                    // Re-verify child-session binding on every request within a bounded handshake budget.
+                    // Per-character focus checks inside a freshly verified watch reuse that start's handshake.
+                    bool fastWatchCheck = request.Str("op") == "act_focus_watch"
+                        && request.Str("phase") == "check"
+                        && AccessibilityReader.HasFreshFocusWatch(request["watchId"]?.GetValue<long>() ?? 0);
+                    if (!fastWatchCheck) Seat.SeatHost.VerifyCurrentSession(2500);
+                    var result = mta.Invoke(() => Execute(request));
+                    response = JsonLine.Ok(result);
+                }
+                catch (Exception ex)
+                {
+                    response = JsonLine.Fail(ex.Message);
+                }
+                response["reqId"] = reqId;
+                output.WriteLine(response.ToJsonString());
             }
-            catch (Exception ex)
-            {
-                response = JsonLine.Fail(ex.Message);
-            }
-            response["reqId"] = reqId;
-            output.WriteLine(response.ToJsonString());
+        }
+        finally
+        {
+            try { mta.Invoke(() => { AccessibilityReader.ClearFocusWatch(); return new JsonObject(); }); } catch { }
         }
     }
 
@@ -145,12 +156,19 @@ internal static class DesktopWorker
                 continue;
             }
             seq++;
-            var res = JsonLine.Ok(new JsonObject
+            var body = new JsonObject
             {
                 ["pid"] = System.Environment.ProcessId,
                 ["seq"] = seq,
                 ["op"] = req.Str("op") ?? ""
-            });
+            };
+            if (req.Str("op") == "act_focus_watch")
+            {
+                body["ok"] = true;
+                body["focused"] = true;
+                if (req.Str("phase") == "start") body["watchId"] = req["watchId"]?.GetValue<long>() ?? 77L;
+            }
+            var res = JsonLine.Ok(body);
             res["reqId"] = reqId;
             output.WriteLine(res.ToJsonString());
         }
@@ -179,21 +197,33 @@ internal static class DesktopWorker
     internal static JsonObject Execute(JsonObject request)
     {
         string op = request.Str("op") ?? "";
-        if (op == "windows") return new JsonObject { ["windows"] = WindowAccess.List() };
-        if (op == "capabilities") return SeatCapabilities.Read(request.Bool("probeCapture") ?? true);
-        var target = WindowTarget.FromJson(request.Obj("target") ?? throw new ArgumentException("Missing worker target."));
-        return op switch
+        JsonObject result;
+        if (op == "act_focus_watch") result = AccessibilityReader.FocusWatch(request);
+        else
         {
-            "observe" => AccessibilityReader.Observe(target, request),
-            "find" => AccessibilityReader.Find(target, request),
-            "read" => AccessibilityReader.Read(target, request["elements"]?.AsArray() ?? throw new ArgumentException("Missing elements."), request),
-            "fill" => AccessibilityReader.Fill(target, request["items"]?.AsArray() ?? throw new ArgumentException("Missing items."), request),
-            "element" => AccessibilityReader.Act(target, request.Obj("element") ?? throw new ArgumentException("Missing element."), request),
-            "window" => WindowAccess.Act(target, request.Str("action") ?? "", request),
-            "act_uia" => AccessibilityReader.ActStep(target, request),
-            "act_wait_control" => AccessibilityReader.WaitControl(target, request),
-            _ => throw new ArgumentException("Unknown desktop worker operation.")
-        };
+            // Any unrelated worker call drops a leftover focus watch so handlers can never leak across steps.
+            AccessibilityReader.ClearFocusWatch();
+            if (op == "windows") result = new JsonObject { ["windows"] = WindowAccess.List() };
+            else if (op == "capabilities") result = SeatCapabilities.Read(request.Bool("probeCapture") ?? true);
+            else
+            {
+                var target = WindowTarget.FromJson(request.Obj("target") ?? throw new ArgumentException("Missing worker target."));
+                result = op switch
+                {
+                    "observe" => AccessibilityReader.Observe(target, request),
+                    "find" => AccessibilityReader.Find(target, request),
+                    "read" => AccessibilityReader.Read(target, request["elements"]?.AsArray() ?? throw new ArgumentException("Missing elements."), request),
+                    "fill" => AccessibilityReader.Fill(target, request["items"]?.AsArray() ?? throw new ArgumentException("Missing items."), request),
+                    "element" => AccessibilityReader.Act(target, request.Obj("element") ?? throw new ArgumentException("Missing element."), request),
+                    "window" => WindowAccess.Act(target, request.Str("action") ?? "", request),
+                    "act_uia" => AccessibilityReader.ActStep(target, request),
+                    "act_wait_control" => AccessibilityReader.WaitControl(target, request),
+                    _ => throw new ArgumentException("Unknown desktop worker operation.")
+                };
+            }
+        }
+        if (AccessibilityReader.ConsumeWorkerDirty()) result["_recycleWorker"] = true;
+        return result;
     }
 
     public static Task<JsonObject> CallAsync(JsonObject request, CancellationToken cancel)
@@ -209,8 +239,8 @@ internal static class DesktopWorker
 
     internal static TimeSpan TimeoutFor(JsonObject request)
     {
-        if (request.Str("op") is "act_uia" or "act_wait_control")
-            return TimeSpan.FromMilliseconds(Math.Clamp(request.Int("actTimeoutMs") ?? 10_000, 500, 30_000));
+        if (request.Str("op") is "act_uia" or "act_wait_control" or "act_focus_watch")
+            return TimeSpan.FromMilliseconds(Math.Clamp(request.Int("actTimeoutMs") ?? 10_000, 200, 30_000));
         int timeoutMs = request.Str("op") == "fill"
             ? Math.Clamp(request.Int("budgetMs") is int b ? b + 3000 : (request["items"] as JsonArray)?.Count * 2500 ?? 10_000, 10_000, 32_000)
             : 10_000;
@@ -394,6 +424,8 @@ internal sealed class DesktopWorkerClient : IDisposable
         public int RequestCount;
         public DateTime LastUsedUtc;
         public int Killed;
+        // Watch currently registered inside this worker generation; count/age rotation is deferred until stop.
+        public long ActiveWatchId;
     }
 
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -475,7 +507,34 @@ internal sealed class DesktopWorkerClient : IDisposable
                 throw new TimeoutException(DesktopWorker.TimeoutMessage(request.Str("op"), timeout));
             }
 
-            var instance = EnsureWorker();
+            string? op = request.Str("op"), phase = request.Str("phase");
+            bool isWatchStart = op == "act_focus_watch" && phase == "start";
+            bool isWatchCheck = op == "act_focus_watch" && phase == "check";
+            bool isWatchStop = op == "act_focus_watch" && phase == "stop";
+            bool isWatchFollowup = isWatchCheck || isWatchStop;
+
+            WorkerInstance instance;
+            if (isWatchFollowup)
+            {
+                long reqWatchId = request["watchId"]?.GetValue<long>() ?? 0;
+                // Follow-up check/stop only talks to the exact generation holding reqWatchId; never spawn a new worker.
+                var existing = Volatile.Read(ref _current);
+                if (reqWatchId <= 0 || existing is null || Volatile.Read(ref existing.Killed) != 0
+                    || existing.ActiveWatchId != reqWatchId || IsExited(existing))
+                {
+                    return new JsonObject { ["ok"] = true, ["effect"] = "verified", ["focused"] = false, ["reason"] = "watch_lost" };
+                }
+                if (ExceedsMemoryLimit(existing))
+                {
+                    DiscardInstance(existing);
+                    return new JsonObject { ["ok"] = true, ["effect"] = "verified", ["focused"] = false, ["reason"] = "watch_lost" };
+                }
+                instance = existing;
+            }
+            else
+            {
+                instance = EnsureWorker();
+            }
             long reqId = Interlocked.Increment(ref _nextReqId);
             var envelope = new JsonObject
             {
@@ -527,9 +586,25 @@ internal sealed class DesktopWorkerClient : IDisposable
             }
 
             bool protocolFatal = false;
+            bool recycleRequested = false;
             try
             {
-                return DesktopWorker.ParseResult(replyLine, expectedReqId: reqId);
+                var result = DesktopWorker.ParseResult(replyLine, expectedReqId: reqId);
+                if (result.Bool("_recycleWorker") == true)
+                {
+                    recycleRequested = true;
+                    result.Remove("_recycleWorker");
+                }
+                if (isWatchStart)
+                {
+                    instance.ActiveWatchId = result.Bool("ok") == true && result.Bool("focused") == true
+                        && result["watchId"]?.GetValue<long>() is long wid && wid > 0 ? wid : 0;
+                }
+                else if (!isWatchCheck)
+                {
+                    instance.ActiveWatchId = 0;
+                }
+                return result;
             }
             catch (InvalidOperationException ex) when (ex.Message.Contains("did not match the request identity", StringComparison.Ordinal)
                 || ex.Message.Contains("returned no valid result", StringComparison.Ordinal)
@@ -543,11 +618,13 @@ internal sealed class DesktopWorkerClient : IDisposable
             {
                 // Account for every valid correlated reply (both ok:true and business ok:false)
                 // so repeated failing UIA calls still honor request-count and memory rotation caps.
+                // While a focus watch is active in this generation, defer count/age rotation until stop so watchId stays
+                // intact across request-count/lifetime boundaries; private memory and dirty-worker limits apply immediately.
                 if (!protocolFatal)
                 {
-                    instance.RequestCount++;
+                    if (!isWatchCheck) instance.RequestCount++;
                     instance.LastUsedUtc = DateTime.UtcNow;
-                    if (ShouldRotateAfterRequest(instance))
+                    if (recycleRequested || (instance.ActiveWatchId > 0 ? ExceedsMemoryLimit(instance) : ShouldRotateAfterRequest(instance)))
                         DiscardInstance(instance);
                 }
             }
@@ -592,6 +669,12 @@ internal sealed class DesktopWorkerClient : IDisposable
         return instance;
     }
 
+    private static bool IsExited(WorkerInstance instance)
+    {
+        try { return instance.Process.HasExited; }
+        catch { return true; }
+    }
+
     private bool IsHealthy(WorkerInstance instance)
     {
         if (Volatile.Read(ref instance.Killed) != 0) return false;
@@ -607,17 +690,21 @@ internal sealed class DesktopWorkerClient : IDisposable
         catch { return false; }
     }
 
+    private bool ExceedsMemoryLimit(WorkerInstance instance)
+    {
+        try
+        {
+            // Process.PrivateMemorySize64 snapshots every process on the machine; read this worker's counters directly.
+            return Core.Native.ProcessFacts.PrivateBytes(instance.Process.SafeHandle) >= _maxPrivateBytes;
+        }
+        catch { return true; }
+    }
+
     private bool ShouldRotateAfterRequest(WorkerInstance instance)
     {
         if (instance.RequestCount >= _maxRequests) return true;
         if (DateTime.UtcNow - instance.StartedUtc >= _maxLifetime) return true;
-        try
-        {
-            // Process.PrivateMemorySize64 snapshots every process on the machine; read this worker's counters directly.
-            if (Core.Native.ProcessFacts.PrivateBytes(instance.Process.SafeHandle) >= _maxPrivateBytes) return true;
-        }
-        catch { return true; }
-        return false;
+        return ExceedsMemoryLimit(instance);
     }
 
     private void RecycleIfIdle()

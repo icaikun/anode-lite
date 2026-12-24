@@ -207,11 +207,11 @@ internal static partial class SeatHost
 
         async Task<JsonObject> Worker(JsonObject request, int timeoutMs)
         {
-            request["actTimeoutMs"] = Math.Max(500, Math.Min(timeoutMs, Remaining()));
+            request["actTimeoutMs"] = Math.Max(200, Math.Min(timeoutMs, Remaining()));
             // The worker re-checks the bound foreground (handle and identity) right before it dispatches.
-            if (request.Str("op") == "act_uia" && bound is not null) request["expectForeground"] = bound.ToJson();
-            // A request that only reads (a wait, a clickable point, a focus check) cannot have changed anything.
-            string failedEffect = request.Str("op") == "act_wait_control" || request.Str("step") is "point" or "focus_check"
+            if (request.Str("op") is "act_uia" or "act_focus_watch" && bound is not null) request["expectForeground"] = bound.ToJson();
+            // A request that only reads (a wait, a clickable point, a focus check/watch) cannot have changed anything.
+            string failedEffect = request.Str("op") is "act_wait_control" or "act_focus_watch" || request.Str("step") is "point" or "focus_check"
                 ? "failed" : "effect_unknown";
             try { return await Desktop.RunWorkerAsync(request, token).ConfigureAwait(false); }
             catch (TimeoutException ex) { throw new ActStop("worker_timeout", failedEffect, ex.Message); }
@@ -340,37 +340,104 @@ internal static partial class SeatHost
                     case "key":
                     {
                         GuardIdentity();
-                        JsonObject? focusRequest = null;
+                        long focusWatchId = 0;
                         if (step.Obj("control") is { } control)
                         {
                             var window = ResolveWindow(step.Obj("window")!);
                             entry["window"] = Summary(window);
-                            focusRequest = new JsonObject
+                            if (action == "type")
                             {
-                                ["op"] = "act_uia", ["step"] = "focus_check", ["target"] = window.Target.ToJson(), ["control"] = control.DeepClone()
-                            };
-                            var check = WorkerOutcome(await Worker((JsonObject)focusRequest.DeepClone(), 10_000).ConfigureAwait(false));
-                            entry["target"] = check["target"]?.DeepClone();
-                            if (check.Bool("focused") != true)
-                                throw new ActStop("focus_mismatch", "not_started", "Keyboard focus is not on the expected control. Add a focus step first.");
-                            GuardIdentity();
+                                // Watch the resolved control's exact RuntimeId with a UIA focus-changed handler and
+                                // per-character checks so same-window focus jumps stop the next character.
+                                var started = WorkerOutcome(await Worker(new JsonObject
+                                {
+                                    ["op"] = "act_focus_watch", ["phase"] = "start", ["target"] = window.Target.ToJson(), ["control"] = control.DeepClone()
+                                }, 10_000).ConfigureAwait(false));
+                                entry["target"] = started["target"]?.DeepClone();
+                                if (started.Bool("focused") != true)
+                                    throw new ActStop("focus_mismatch", "not_started", "Keyboard focus is not on the expected control. Add a focus step first.");
+                                focusWatchId = started["watchId"]?.GetValue<long>() ?? 0;
+                                if (focusWatchId <= 0)
+                                    throw new ActStop("focus_unverified", "not_started", "Could not establish a focus watch for the target control.");
+                            }
+                            else
+                            {
+                                var check = WorkerOutcome(await Worker(new JsonObject
+                                {
+                                    ["op"] = "act_uia", ["step"] = "focus_check", ["target"] = window.Target.ToJson(), ["control"] = control.DeepClone()
+                                }, 10_000).ConfigureAwait(false));
+                                entry["target"] = check["target"]?.DeepClone();
+                                if (check.Bool("focused") != true)
+                                    throw new ActStop("focus_mismatch", "not_started", "Keyboard focus is not on the expected control. Add a focus step first.");
+                                GuardIdentity();
+                            }
                         }
-                        BeforeDispatch();
                         if (action == "type")
                         {
+                            JsonObject? typed = null;
                             string? guardReason = null;
-                            // Control-bound text: the Win32 focus window must not change mid-typing (a cheap check between
-                            // chunks; controls inside one window are re-checked through UIA after typing).
-                            IntPtr focusAtStart = focusRequest is null ? IntPtr.Zero : FocusWindow();
-                            string? TypeGuard()
+                            JsonObject? stopWatch = null;
+                            string? stopWatchError = null;
+                            try
                             {
-                                if (GuardProblem() is { } problem) return problem;
-                                if (focusAtStart != IntPtr.Zero && FocusWindow() != focusAtStart) return "focus_moved";
-                                return null;
+                                GuardIdentity();
+                                BeforeDispatch();
+                                IntPtr focusAtStart = focusWatchId > 0 ? FocusWindow() : IntPtr.Zero;
+                                string? TypeGuard()
+                                {
+                                    if (GuardProblem() is { } problem) return problem;
+                                    if (focusAtStart != IntPtr.Zero && FocusWindow() != focusAtStart) return "focus_moved";
+                                    if (focusWatchId <= 0) return null;
+                                    if (cancel.IsCancellationRequested) return "cancelled";
+                                    if (token.IsCancellationRequested || Remaining() <= 0) return "budget_exceeded";
+                                    try
+                                    {
+                                        var checkReq = new JsonObject
+                                        {
+                                            ["op"] = "act_focus_watch", ["phase"] = "check", ["watchId"] = focusWatchId,
+                                            ["actTimeoutMs"] = Math.Clamp(Remaining(), 200, 500)
+                                        };
+                                        var checkRes = Desktop.RunWorkerAsync(checkReq, token).GetAwaiter().GetResult();
+                                        if (checkRes.Bool("ok") != true) return "focus_unverified";
+                                        if (checkRes.Bool("focused") != true)
+                                            return checkRes.Str("reason") is "watch_lost" or "watch_unverified" ? "focus_unverified" : "focus_moved";
+                                    }
+                                    catch (OperationCanceledException) { return cancel.IsCancellationRequested ? "cancelled" : "budget_exceeded"; }
+                                    catch (Exception) { return "focus_unverified"; }
+                                    // Final local guard right before keystroke injection closes the IPC round-trip gap.
+                                    if (cancel.IsCancellationRequested) return "cancelled";
+                                    if (token.IsCancellationRequested || Remaining() <= 0) return "budget_exceeded";
+                                    if (GuardProblem() is { } afterProblem) return afterProblem;
+                                    if (focusAtStart != IntPtr.Zero && FocusWindow() != focusAtStart) return "focus_moved";
+                                    return null;
+                                }
+                                static string GuardMessage(string reason) => reason switch
+                                {
+                                    "cancelled" => "The plan was cancelled while typing.",
+                                    "budget_exceeded" => "The plan reached its budget while typing.",
+                                    "focus_unverified" => "Keyboard focus could not be verified before the next character.",
+                                    "focus_moved" => "Keyboard focus moved away from the expected control while typing.",
+                                    "modal_opened" => "A modal dialog opened while typing.",
+                                    _ => "The foreground window changed while typing."
+                                };
+                                typed = InputInjector.TypeText(step.Str("text")!, step.Int("perCharMs"), Math.Max(50, Remaining()), token,
+                                    () => (guardReason = TypeGuard()) is null ? null : GuardMessage(guardReason));
                             }
-                            var typed = InputInjector.TypeText(step.Str("text")!, step.Int("perCharMs"), Math.Max(50, Remaining()), token,
-                                () => (guardReason = TypeGuard()) is null ? null : "The foreground or keyboard focus changed while typing.");
-                            if (typed.Bool("ok") != true)
+                            finally
+                            {
+                                if (focusWatchId > 0)
+                                {
+                                    try
+                                    {
+                                        stopWatch = await Desktop.RunWorkerAsync(new JsonObject
+                                        {
+                                            ["op"] = "act_focus_watch", ["phase"] = "stop", ["watchId"] = focusWatchId, ["actTimeoutMs"] = 1500
+                                        }, CancellationToken.None).ConfigureAwait(false);
+                                    }
+                                    catch (Exception ex) { stopWatchError = ex.Message; }
+                                }
+                            }
+                            if (typed!.Bool("ok") != true)
                             {
                                 var progress = typed.Obj("result") ?? typed;
                                 var evidence = new JsonObject();
@@ -381,19 +448,26 @@ internal static partial class SeatHost
                                     partly ? "dispatched" : "not_started", typed.Str("error") ?? "Typing did not complete.", evidence);
                             }
                             entry["effect"] = "dispatched";
-                            entry["characters"] = step.Str("text")!.Length;
-                            // Text bound to a control must have landed there: focus that moved mid-typing sent the rest elsewhere.
-                            if (focusRequest is not null)
+                            entry["characters"] = typed.Obj("result")?.Int("typed") ?? step.Str("text")!.Length;
+                            // Final check against the locked RuntimeId + drained drift flag catches a jump right after the last key.
+                            if (focusWatchId > 0)
                             {
-                                JsonObject after;
-                                try { after = await Worker(focusRequest, 10_000).ConfigureAwait(false); }
-                                catch (ActStop stop) { throw new ActStop("focus_unverified", "dispatched", $"The text was sent, but focus could not be re-checked: {stop.Message}"); }
-                                if (after.Bool("ok") != true || after.Bool("focused") != true)
-                                    throw new ActStop("focus_moved", "dispatched", "The text was sent, but keyboard focus is no longer on the expected control; some characters may have gone elsewhere.");
+                                if (stopWatchError is not null || stopWatch is null || stopWatch.Bool("ok") != true)
+                                    throw new ActStop("focus_unverified", "dispatched", $"The text was sent, but focus could not be re-checked: {stopWatchError ?? stopWatch?.Str("error") ?? "worker failed"}");
+                                if (stopWatch.Bool("focused") != true)
+                                {
+                                    string why = stopWatch.Str("reason") ?? "focus_moved";
+                                    if (why is "watch_lost" or "watch_unverified")
+                                        throw new ActStop("focus_unverified", "dispatched", "The text was sent, but the focus watch could not verify the final focus state.");
+                                    throw new ActStop("focus_moved", "dispatched", why == "focus_drifted"
+                                        ? "The text was sent, but keyboard focus drifted away from the expected control during typing; some characters may have gone elsewhere."
+                                        : "The text was sent, but keyboard focus is no longer on the expected control; some characters may have gone elsewhere.");
+                                }
                             }
                         }
                         else
                         {
+                            BeforeDispatch();
                             InputInjector.Press(step.Str("keys")!, step.Int("holdMs") ?? 40, useScanCode: true, token);
                             entry["effect"] = "dispatched";
                         }
@@ -435,7 +509,6 @@ internal static partial class SeatHost
                         bool unknownSeen = false;
                         while (true)
                         {
-                            long pollStart = waitWatch.ElapsedMilliseconds;
                             var all = SeatWindows(out bool complete);
                             var rows = all.Where(w => RowMatches(w, selector)).ToList();
                             if (known is not null) rows = rows.Where(w => w.Target == known).ToList();
@@ -458,9 +531,10 @@ internal static partial class SeatHost
                                 }
                             }
                             else done = state == "foreground" ? rows.Count == 1 && rows[0].Foreground : rows.Count == 1;
-                            // A look that began after the step's limit does not count.
-                            if (done && pollStart <= limit) { matched = rows.FirstOrDefault(); break; }
-                            if (waitWatch.ElapsedMilliseconds >= limit)
+                            // Judge against completion time, so a slow poll that finishes after the limit never succeeds late.
+                            long finishedAt = waitWatch.ElapsedMilliseconds;
+                            if (done && finishedAt <= limit) { matched = rows.FirstOrDefault(); break; }
+                            if (finishedAt >= limit)
                             {
                                 bool budgetCapped = limit < (step.Int("timeoutMs") ?? 10_000);
                                 string reason = budgetCapped ? "budget_exceeded"

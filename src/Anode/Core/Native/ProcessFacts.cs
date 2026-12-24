@@ -66,16 +66,34 @@ internal static class ProcessFacts
     public static string? Name(Info info)
     {
         if (info.NameRead) return info.Name;
-        info.NameRead = true;
-        try
+        try { return RequireName(info); }
+        catch (Exception ex) when (ex is Win32Exception or ArgumentException or InvalidOperationException)
         {
-            using var handle = Open(info.Pid);
-            var buffer = new StringBuilder(1024);
-            uint size = (uint)buffer.Capacity;
-            if (QueryFullProcessImageName(handle, 0, buffer, ref size))
-                info.Name = Path.GetFileNameWithoutExtension(buffer.ToString());
+            info.NameRead = true;
+            return null;
         }
-        catch (Exception ex) when (ex is Win32Exception or ArgumentException) { }
+    }
+
+    /// <summary>
+    /// Executable name without extension. Distinguishes an exited process (InvalidOperationException) or missing PID
+    /// (ArgumentException) from an unreadable/access-denied process (Win32Exception) so window enumeration does not
+    /// mistake an unreadable window for a closed one.
+    /// </summary>
+    public static string RequireName(Info info)
+    {
+        if (info.NameRead && info.Name is not null) return info.Name;
+        using var handle = Open(info.Pid);
+        var buffer = new StringBuilder(1024);
+        uint size = (uint)buffer.Capacity;
+        if (!QueryFullProcessImageName(handle, 0, buffer, ref size))
+        {
+            int err = Marshal.GetLastPInvokeError();
+            if (GetProcessTimes(handle, out _, out long exit, out _, out _) && exit != 0)
+                throw new InvalidOperationException($"Process {info.Pid} has exited.");
+            throw new Win32Exception(err);
+        }
+        info.Name = Path.GetFileNameWithoutExtension(buffer.ToString());
+        info.NameRead = true;
         return info.Name;
     }
 

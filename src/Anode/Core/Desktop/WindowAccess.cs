@@ -74,7 +74,7 @@ internal static class WindowAccess
         var windows = new JsonArray();
         var cache = new Dictionary<uint, ProcessFacts.Info>();
         bool unreadable = false;
-        EnumWindows((handle, _) =>
+        bool enumerated = EnumWindows((handle, _) =>
         {
             if (!Win.IsWindowVisible(handle)) return true;
             try
@@ -84,12 +84,13 @@ internal static class WindowAccess
                 window["target"] = target.ToJson();
                 windows.Add(window);
             }
-            // Closed meanwhile or outside the seat: not one of the seat's windows. Anything else hides a window.
+            // Closed meanwhile, exited process, or outside the seat: not one of the seat's windows. Anything else hides a window.
             catch (InvalidOperationException) { }
-            catch (Exception ex) when (ex is ArgumentException or System.ComponentModel.Win32Exception) { unreadable = true; }
+            catch (ArgumentException) { if (IsWindow(handle)) unreadable = true; }
+            catch (System.ComponentModel.Win32Exception) { unreadable = true; }
             return windows.Count < 256;
         }, IntPtr.Zero);
-        complete = !unreadable && windows.Count < 256;
+        complete = enumerated && !unreadable && windows.Count < 256;
         return windows;
     }
 
@@ -110,8 +111,7 @@ internal static class WindowAccess
         Win.GetWindowText(handle, title, title.Capacity);
         var className = new StringBuilder(256);
         GetClassName(handle, className, className.Capacity);
-        string name = ProcessFacts.Name(ProcessFacts.Get((uint)target.Pid, cache))
-            ?? throw new InvalidOperationException("That window's process has exited. List seat windows again.");
+        string name = ProcessFacts.RequireName(ProcessFacts.Get((uint)target.Pid, cache));
         return new JsonObject
         {
             ["pid"] = target.Pid, ["process"] = name, ["title"] = title.ToString(),

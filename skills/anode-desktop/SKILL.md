@@ -171,8 +171,9 @@ desktop and know the selectors, put the whole flow into one `seat_act` plan inst
 - Prefer waits on real conditions (`wait_control`, `wait_window`) over `wait_ms`. A plan has no launch step: start the app
   with `seat_run` first, then make the plan's first step a `wait_window` (`state: "foreground"`) for its window.
 - Every non-wait step needs a foreground window to guard against; a plan of actions with nothing in front stops with
-  `no_foreground_window`. Text bound to a control (`type` with window+control) cannot contain Tab or line breaks; focus is
-  re-checked after typing and a move stops the plan with `focus_moved`.
+  `no_foreground_window`. Text bound to a control (`type` with window+control) cannot contain Tab or line breaks; its
+  resolved control RuntimeId is watched by a UIA focus-changed listener and checked before every character (stopping with
+  `focus_moved` and the exact typed count if focus moves). Prefer `set_value` when exact write+readback is required.
 - Read `effect` on every step: `verified`, `dispatched`, `effect_unknown`, `failed`, `not_started`. The plan stops at the
   first failure. `retrySafe: true` means the whole plan can be sent again unchanged; `stoppedStepRetrySafe: true` means
   resuming from `stoppedAt` repeats no input (`remaining` counts the stopped step). Never replay `dispatched` or

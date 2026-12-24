@@ -722,6 +722,26 @@ internal static class DesktopChecks
         int pid5 = r5.Int("pid") ?? 0;
         Require(pid5 > 0 && pid5 != pid4, "Worker did not respawn after oversized response.");
 
+        // 4b. Active focus watch survives request-count and lifetime boundaries on the same PID, rotates on stop,
+        //     and a follow-up stop after discard returns watch_lost without spawning a worker.
+        using (var watchClient = new DesktopWorkerClient(LoopFactory, maxRequests: 2, maxLifetime: TimeSpan.FromMilliseconds(150), maxResponseChars: 16_384))
+        {
+            var w0 = await watchClient.CallAsync(new JsonObject { ["op"] = "observe" }, TimeSpan.FromSeconds(5), default);
+            int wPid = w0.Int("pid") ?? 0;
+            var wStart = await watchClient.CallAsync(new JsonObject { ["op"] = "act_focus_watch", ["phase"] = "start", ["watchId"] = 99L }, TimeSpan.FromSeconds(5), default);
+            Require(wStart.Int("pid") == wPid && wStart["watchId"]?.GetValue<long>() == 99L, "Focus watch start did not stay on warm worker.");
+            await Task.Delay(200);
+            var wCheck = await watchClient.CallAsync(new JsonObject { ["op"] = "act_focus_watch", ["phase"] = "check", ["watchId"] = 99L }, TimeSpan.FromSeconds(5), default);
+            Require(wCheck.Bool("focused") == true && wCheck.Int("pid") == wPid, "Focus watch check rotated across count/lifetime boundary.");
+            var wStop = await watchClient.CallAsync(new JsonObject { ["op"] = "act_focus_watch", ["phase"] = "stop", ["watchId"] = 99L }, TimeSpan.FromSeconds(5), default);
+            Require(wStop.Bool("focused") == true && wStop.Int("pid") == wPid, "Focus watch stop did not run on the original worker.");
+            var wLost = await watchClient.CallAsync(new JsonObject { ["op"] = "act_focus_watch", ["phase"] = "stop", ["watchId"] = 99L }, TimeSpan.FromSeconds(5), default);
+            Require(wLost.Bool("focused") == false && wLost.Str("reason") == "watch_lost" && wLost["pid"] is null,
+                "Focus watch stop after rotation spawned a worker instead of returning watch_lost.");
+            var wAfter = await watchClient.CallAsync(new JsonObject { ["op"] = "observe" }, TimeSpan.FromSeconds(5), default);
+            Require((wAfter.Int("pid") ?? 0) != wPid, "Worker did not rotate after focus watch stopped.");
+        }
+
         // 5. Fast wait registers zero snapshots on misses (proving 16 existing snapshot slots are never evicted)
         //    and registers exactly one fresh snapshot on match.
         int polls = 0;
