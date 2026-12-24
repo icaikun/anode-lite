@@ -1,0 +1,432 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
+using System.Windows.Automation;
+using Anode.Core.Bridge;
+
+namespace Anode.Core.Desktop;
+
+/// <summary>
+/// Single UIA steps for seat_act, run in the verified desktop worker. Targets are resolved by selector at execution
+/// time and must be proven unique. Every result carries a public effect: verified, dispatched, effect_unknown, failed
+/// or not_started, so the host can stop a batch without guessing from prose. Nothing here sends an action twice.
+/// </summary>
+internal static partial class AccessibilityReader
+{
+    internal sealed record Selector(string? AutomationId, string? Name, string? NameContains, string? Role, string? TextContains, bool IncludeOffscreen)
+    {
+        public static Selector From(JsonObject o) => new(o.Str("automationId"), o.Str("name"), o.Str("nameContains"),
+            o.Str("role"), o.Str("textContains"), o.Bool("includeOffscreen") ?? false);
+        public bool Empty => AutomationId is null && Name is null && NameContains is null && Role is null && TextContains is null;
+    }
+
+    private sealed record Match(AutomationElement Element, int[] RuntimeId, int[] Path);
+
+    /// <summary>Complete is true only when every reachable control was examined without a provider error or early stop.</summary>
+    private sealed record Resolution(List<Match> Matches, bool Complete, int Visited);
+
+    private const int ResolveMaxVisited = 3000, ResolveMaxDepth = 25, ResolveMaxMs = 4000;
+
+    private static Resolution Resolve(AutomationElement root, Selector selector, int maxMatches, Dictionary<int, int> sessionCache)
+    {
+        var cache = selector.TextContains is null ? IdentityMatchCache : TextMatchCache;
+        var matches = new List<Match>();
+        var seen = new HashSet<string>();
+        var queue = new Queue<(AutomationElement Element, int[]? RuntimeId, int[] Path)>();
+        int[]? rootId = RuntimeId(root);
+        if (rootId is { Length: > 0 }) seen.Add(Key(rootId));
+        queue.Enqueue((root, rootId, Array.Empty<int>()));
+        bool complete = true;
+        int visited = 0;
+        var watch = Stopwatch.StartNew();
+        while (queue.Count > 0)
+        {
+            if (visited >= ResolveMaxVisited || watch.ElapsedMilliseconds >= ResolveMaxMs) { complete = false; break; }
+            var current = queue.Dequeue();
+            visited++;
+            try
+            {
+                int[] runtimeId = current.RuntimeId ?? current.Element.GetRuntimeId() ?? Array.Empty<int>();
+                if (current.RuntimeId is null && runtimeId.Length > 0 && !seen.Add(Key(runtimeId))) { visited--; continue; }
+                var probe = current.Element.GetUpdatedCache(cache);
+                var cached = probe.Cached;
+                VerifyElementSession(cached.ProcessId, sessionCache);
+                if (current.Path.Length > 0 && (selector.IncludeOffscreen || !cached.IsOffscreen) && SelectorMatches(probe, cached, selector))
+                {
+                    matches.Add(new Match(current.Element, runtimeId, current.Path));
+                    // Enough matches to answer the caller, but the search stopped early, so it is not a completeness proof.
+                    if (matches.Count >= maxMatches) return new Resolution(matches, false, visited);
+                }
+                if (current.Path.Length >= ResolveMaxDepth)
+                {
+                    if (Walker.GetFirstChild(current.Element) is not null) complete = false;
+                    continue;
+                }
+                int index = 0;
+                var siblings = new HashSet<string>();
+                var child = Walker.GetFirstChild(current.Element);
+                while (child is not null)
+                {
+                    int[]? id = RuntimeId(child);
+                    string? key = id is { Length: > 0 } ? Key(id) : null;
+                    // A provider that repeats a sibling may hide later siblings; stopping here means the search is incomplete.
+                    if (key is not null && !siblings.Add(key)) { complete = false; break; }
+                    if (key is null || seen.Add(key)) queue.Enqueue((child, id, current.Path.Append(index).ToArray()));
+                    index++;
+                    if (queue.Count + visited > ResolveMaxVisited) { complete = false; break; }
+                    child = Walker.GetNextSibling(child);
+                }
+            }
+            catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException)
+            {
+                complete = false;
+            }
+        }
+        return new Resolution(matches, complete, visited);
+    }
+
+    private static bool SelectorMatches(AutomationElement probe, AutomationElement.AutomationElementInformation cached, Selector s)
+    {
+        if (s.AutomationId is not null && !string.Equals(cached.AutomationId ?? "", s.AutomationId, StringComparison.Ordinal)) return false;
+        if (s.Name is not null && !string.Equals(cached.Name ?? "", s.Name, StringComparison.Ordinal)) return false;
+        if (s.NameContains is not null && !(cached.Name ?? "").Contains(s.NameContains, StringComparison.OrdinalIgnoreCase)) return false;
+        if (s.Role is not null && !string.Equals(Role(cached.ControlType), s.Role, StringComparison.OrdinalIgnoreCase)) return false;
+        if (s.TextContains is not null)
+        {
+            bool hit = (cached.Name ?? "").Contains(s.TextContains, StringComparison.OrdinalIgnoreCase);
+            if (!hit && !cached.IsPassword && GetCachedBool(probe, AutomationElement.IsValuePatternAvailableProperty))
+            {
+                string? val = probe.GetCachedPropertyValue(ValuePattern.ValueProperty, true) as string;
+                hit = !string.IsNullOrEmpty(val) && val.Contains(s.TextContains, StringComparison.OrdinalIgnoreCase);
+            }
+            if (!hit) return false;
+        }
+        return true;
+    }
+
+    private static JsonObject CandidateSummary(Match match)
+    {
+        var summary = new JsonObject();
+        try
+        {
+            var info = match.Element.Current;
+            summary["role"] = Role(info.ControlType);
+            summary["name"] = Clip(info.Name, 120);
+            summary["automationId"] = Clip(info.AutomationId, 128);
+            var b = info.BoundingRectangle;
+            if (!b.IsEmpty) summary["bounds"] = WindowAccess.RectangleJson(new Rectangle((int)b.X, (int)b.Y, Math.Max(0, (int)b.Width), Math.Max(0, (int)b.Height)));
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException) { summary["unavailable"] = true; }
+        return summary;
+    }
+
+    private static JsonObject TargetSummary(JsonObject node) => new()
+    {
+        ["role"] = node.Str("role"), ["name"] = Clip(node.Str("name"), 120), ["automationId"] = node.Str("automationId"),
+        ["bounds"] = node["bounds"]?.DeepClone()
+    };
+
+    private static JsonObject ActOk(string effect, JsonObject? target = null) =>
+        new() { ["ok"] = true, ["effect"] = effect, ["target"] = target };
+
+    private static JsonObject ActFail(string reason, string effect, string error, JsonObject? target = null, JsonArray? candidates = null)
+    {
+        var result = new JsonObject { ["ok"] = false, ["reason"] = reason, ["effect"] = effect, ["error"] = error, ["target"] = target };
+        if (candidates is not null) result["candidates"] = candidates;
+        return result;
+    }
+
+    /// <summary>Resolves the selector to exactly one control, or explains why it cannot.</summary>
+    private static (Match? Match, JsonObject? Failure) ResolveUnique(AutomationElement root, Selector selector, Dictionary<int, int> sessionCache)
+    {
+        var resolution = Resolve(root, selector, 2, sessionCache);
+        if (resolution.Matches.Count > 1)
+            return (null, ActFail("ambiguous_target", "not_started", "More than one control matches the selector; add automationId, name or role to make it unique.",
+                candidates: new JsonArray(resolution.Matches.Take(3).Select(m => (JsonNode)CandidateSummary(m)).ToArray())));
+        if (resolution.Matches.Count == 0)
+            return (null, resolution.Complete
+                ? ActFail("target_not_found", "not_started", "No control in the window matches the selector.")
+                : ActFail("target_unproven", "not_started", $"No match found, but the search could not cover the whole window ({resolution.Visited} controls visited)."));
+        if (!resolution.Complete)
+            return (null, ActFail("target_unproven", "not_started",
+                $"One match found, but the search could not cover the whole window ({resolution.Visited} controls visited), so it is not proven unique.",
+                CandidateSummary(resolution.Matches[0])));
+        return (resolution.Matches[0], null);
+    }
+
+    /// <summary>
+    /// The last check before an action is sent: the host's bound foreground window still holds the foreground and no
+    /// modal dialog blocks the target window. Resolving can take seconds, so the host's own check is not enough.
+    /// </summary>
+    private static JsonObject? PreDispatchProblem(IntPtr handle, JsonObject request, JsonObject summary)
+    {
+        if (request["expectForeground"] is JsonObject expectedJson)
+        {
+            var expected = WindowTarget.FromJson(expectedJson);
+            var fg = WindowAccess.ForegroundRoot();
+            bool same = fg.ToInt64() == expected.Handle;
+            if (same)
+            {
+                // The handle alone could have been reused by another process.
+                try { same = WindowAccess.Identify(fg) == expected; }
+                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { same = false; }
+            }
+            if (!same) return ActFail("window_changed", "not_started", "The foreground window changed while the target was being resolved.", summary);
+        }
+        if (WindowAccess.HasOwnedModalDialog(handle))
+            return ActFail("modal_opened", "not_started", "A modal dialog blocks the target window.", summary);
+        return null;
+    }
+
+    /// <summary>Whether the control at a screen point is the resolved control or one of its descendants.</summary>
+    private static bool PointHitsTarget(System.Windows.Point point, int[] targetId)
+    {
+        AutomationElement? hit;
+        try { hit = AutomationElement.FromPoint(point); }
+        catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException) { return false; }
+        for (int depth = 0; hit is not null && depth < 32; depth++)
+        {
+            if ((RuntimeId(hit) ?? Array.Empty<int>()).SequenceEqual(targetId)) return true;
+            try { hit = Walker.GetParent(hit); }
+            catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException) { return false; }
+        }
+        return false;
+    }
+
+    /// <summary>One seat_act UIA step: invoke, set_value, set_toggle, select, expand, collapse, focus, point or focus_check.</summary>
+    public static JsonObject ActStep(WindowTarget target, JsonObject request)
+    {
+        var handle = WindowAccess.Verify(target);
+        var root = AutomationElement.FromHandle(handle);
+        var selector = Selector.From(request.Obj("control") ?? throw new ArgumentException("Missing control selector."));
+        if (selector.Empty) return ActFail("invalid_selector", "not_started", "The control selector is empty.");
+        string step = request.Str("step") ?? throw new ArgumentException("Missing step.");
+        var sessionCache = new Dictionary<int, int>();
+        var (match, failure) = ResolveUnique(root, selector, sessionCache);
+        if (failure is not null) return failure;
+        int noText = 0;
+        var node = Describe(match!.Element, match.RuntimeId, match.Path, null, ref noText, sessionCache);
+        var summary = TargetSummary(node);
+        if (node.Bool("password") == true) return ActFail("password_control", "not_started", "Password controls require the user's direct interaction.", summary);
+        var element = match.Element;
+        bool Offered(string action) => node["actions"] is JsonArray offered && offered.Any(v => v?.GetValue<string>() == action);
+
+        if (step == "focus_check")
+        {
+            var focused = AutomationElement.FocusedElement;
+            int[]? focusedId = focused is null ? null : RuntimeId(focused);
+            var ok = ActOk("verified", summary);
+            ok["focused"] = focusedId is not null && focusedId.SequenceEqual(match.RuntimeId);
+            return ok;
+        }
+        if (node.Bool("enabled") != true) return ActFail("target_disabled", "not_started", "The control is disabled.", summary);
+        if (step == "point")
+        {
+            if (node.Bool("offscreen") == true) return ActFail("no_clickable_point", "not_started", "The control is offscreen.", summary);
+            if (!element.TryGetClickablePoint(out var point))
+                return ActFail("no_clickable_point", "not_started", "The control has no clickable point (it may be covered or clipped).", summary);
+            if (!PointHitsTarget(point, match.RuntimeId))
+                return ActFail("target_obscured", "not_started", "Another control covers the target's clickable point.", summary);
+            var ok = ActOk("verified", summary);
+            ok["x"] = (int)Math.Round(point.X);
+            ok["y"] = (int)Math.Round(point.Y);
+            return ok;
+        }
+
+        string? required = step switch
+        {
+            "invoke" => "invoke", "set_value" => "set_value", "set_toggle" => "toggle", "select" => "select",
+            "expand" => "expand", "collapse" => "collapse", "focus" => "focus", _ => null
+        };
+        if (required is null) return ActFail("invalid_step", "not_started", $"Unknown UIA step '{step}'.", summary);
+        if (!Offered(required)) return ActFail("action_not_offered", "not_started", $"The control does not offer '{required}'.", summary);
+
+        T Pattern<T>(AutomationPattern id) where T : class => element.TryGetCurrentPattern(id, out var value) ? (T)value : throw Stale();
+        // Checked again right before each side effect: resolving and pattern lookups can take a while.
+        JsonObject? Gate() => PreDispatchProblem(handle, request, summary);
+        bool dispatched = false;
+        try
+        {
+            WindowAccess.Verify(target);
+            if (PreDispatchProblem(handle, request, summary) is { } blocked) return blocked;
+            switch (step)
+            {
+                case "invoke":
+                {
+                    var pattern = Pattern<InvokePattern>(InvokePattern.Pattern);
+                    if (Gate() is { } blockedInvoke) return blockedInvoke;
+                    dispatched = true;
+                    pattern.Invoke();
+                    return ActOk("dispatched", summary);
+                }
+                case "set_value":
+                {
+                    var pattern = Pattern<ValuePattern>(ValuePattern.Pattern);
+                    string value = request.Str("value") ?? "";
+                    if (Gate() is { } blockedValue) return blockedValue;
+                    dispatched = true;
+                    JsonObject result;
+                    // SetValue throws only after sending, when the control still shows its old value.
+                    try { result = SetValue(pattern, value, node.Str("role") == "ComboBox"); }
+                    catch (InvalidOperationException ex) { return ActFail("verification_failed", "dispatched", ex.Message, summary); }
+                    switch (result.Str("readback"))
+                    {
+                        case "exact": return ActOk("verified", summary);
+                        case "unavailable":
+                            return ActFail("readback_unavailable", "effect_unknown", "The value was sent, but the control could not be read back.", summary);
+                        case "changed" when request.Bool("allowReformat") == true:
+                        {
+                            // Accepted on request, not verified as equivalent.
+                            var ok = ActOk("dispatched", summary);
+                            ok["reformatted"] = true;
+                            ok["readbackLength"] = (result.Str("value") ?? "").Length;
+                            return ok;
+                        }
+                        default:
+                        {
+                            var mismatch = ActFail("value_mismatch", "dispatched",
+                                "The control changed the value it was given; pass allowReformat=true if a reformatted value is acceptable.", summary);
+                            mismatch["readbackLength"] = (result.Str("value") ?? "").Length;
+                            return mismatch;
+                        }
+                    }
+                }
+                case "set_toggle":
+                {
+                    var pattern = Pattern<TogglePattern>(TogglePattern.Pattern);
+                    var wanted = request.Bool("state") == true ? ToggleState.On : ToggleState.Off;
+                    var state = pattern.Current.ToggleState;
+                    if (state == wanted)
+                    {
+                        var same = ActOk("verified", summary);
+                        same["unchanged"] = true;
+                        return same;
+                    }
+                    // Send once, then only read. A second toggle is sent only after the first is seen to have moved the
+                    // control into a different (intermediate) state; a slow provider never causes a repeat.
+                    for (int sent = 0; sent < 2; sent++)
+                    {
+                        var before = pattern.Current.ToggleState;
+                        if (before == wanted) return ActOk("verified", summary);
+                        if (Gate() is { } blockedToggle)
+                            return sent == 0 ? blockedToggle : ActFail(blockedToggle.Str("reason")!, "dispatched", "The first toggle was sent; the second was withheld: " + blockedToggle.Str("error"), summary);
+                        dispatched = true;
+                        pattern.Toggle();
+                        if (!WaitFor(() => pattern.Current.ToggleState != before, 700))
+                            return ActFail("verification_failed", "effect_unknown", "Toggle was sent, but the control did not report a new state.", summary);
+                        if (pattern.Current.ToggleState == wanted) return ActOk("verified", summary);
+                    }
+                    return ActFail("verification_failed", "dispatched", $"The control is {pattern.Current.ToggleState}, not {wanted}.", summary);
+                }
+                case "select":
+                {
+                    var pattern = Pattern<SelectionItemPattern>(SelectionItemPattern.Pattern);
+                    if (Gate() is { } blockedSelect) return blockedSelect;
+                    dispatched = true;
+                    pattern.Select();
+                    return WaitFor(() => pattern.Current.IsSelected, 500)
+                        ? ActOk("verified", summary)
+                        : ActFail("verification_failed", "dispatched", "Select was sent, but the item does not report being selected.", summary);
+                }
+                case "expand":
+                case "collapse":
+                {
+                    var pattern = Pattern<ExpandCollapsePattern>(ExpandCollapsePattern.Pattern);
+                    if (Gate() is { } blockedExpand) return blockedExpand;
+                    dispatched = true;
+                    if (step == "expand") pattern.Expand(); else pattern.Collapse();
+                    var wantState = step == "expand" ? ExpandCollapseState.Expanded : ExpandCollapseState.Collapsed;
+                    return WaitFor(() => pattern.Current.ExpandCollapseState == wantState, 500)
+                        ? ActOk("verified", summary)
+                        : ActFail("verification_failed", "dispatched", $"{step} was sent, but the control is not {wantState}.", summary);
+                }
+                case "focus":
+                {
+                    if (Gate() is { } blockedFocus) return blockedFocus;
+                    dispatched = true;
+                    element.SetFocus();
+                    return WaitFor(() => element.Current.HasKeyboardFocus, 300)
+                        ? ActOk("verified", summary)
+                        : ActFail("verification_failed", "dispatched", "Focus was requested, but the control does not report keyboard focus.", summary);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException)
+        {
+            return ActFail("step_failed", dispatched ? "effect_unknown" : "not_started", ex.Message, summary);
+        }
+        return ActFail("invalid_step", "not_started", $"Unknown UIA step '{step}'.", summary);
+    }
+
+    private static bool? Enabled(Match match)
+    {
+        try { return match.Element.Current.IsEnabled; }
+        catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException) { return null; }
+    }
+
+    private static bool WaitFor(Func<bool> condition, int milliseconds)
+    {
+        var watch = Stopwatch.StartNew();
+        while (true)
+        {
+            try { if (condition()) return true; }
+            catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException) { return false; }
+            if (watch.ElapsedMilliseconds >= milliseconds) return false;
+            Thread.Sleep(50);
+        }
+    }
+
+    /// <summary>
+    /// Waits inside the worker for a control state: exists, missing, enabled or disabled. Pure polling with adaptive
+    /// backoff; "missing" needs a complete search, so a slow or failing provider never reads as the control having gone.
+    /// exists, enabled and disabled need the selector to match exactly one control (proven by a complete search), the
+    /// same uniqueness rule as actions. A look that began after the time limit does not count.
+    /// </summary>
+    public static JsonObject WaitControl(WindowTarget target, JsonObject request)
+    {
+        var selector = Selector.From(request.Obj("control") ?? throw new ArgumentException("Missing control selector."));
+        if (selector.Empty) return ActFail("invalid_selector", "not_started", "The control selector is empty.");
+        string state = request.Str("state") ?? "exists";
+        int waitMs = Math.Clamp(request.Int("waitMs") ?? 10_000, 0, 25_000);
+        int[] backoff = { 100, 150, 250 };
+        var watch = Stopwatch.StartNew();
+        int attempt = 0, lastCount = 0;
+        bool lastComplete = false;
+        while (true)
+        {
+            IntPtr handle;
+            try { handle = WindowAccess.Verify(target); }
+            catch (InvalidOperationException ex) { return ActFail("window_closed", "failed", ex.Message); }
+            var root = AutomationElement.FromHandle(handle);
+            long lookStart = watch.ElapsedMilliseconds;
+            var resolution = Resolve(root, selector, 2, new Dictionary<int, int>());
+            lastCount = resolution.Matches.Count;
+            lastComplete = resolution.Complete;
+            Match? unique = resolution.Matches.Count == 1 && resolution.Complete ? resolution.Matches[0] : null;
+            Match? hit = state switch
+            {
+                "exists" => unique,
+                "enabled" or "disabled" => unique is not null && Enabled(unique) == (state == "enabled") ? unique : null,
+                _ => null
+            };
+            bool satisfied = state == "missing" ? resolution.Matches.Count == 0 && resolution.Complete : hit is not null;
+            if (satisfied && lookStart <= waitMs)
+            {
+                var ok = ActOk("verified", hit is null ? null : CandidateSummary(hit));
+                ok["state"] = state;
+                ok["waitedMs"] = watch.ElapsedMilliseconds;
+                return ok;
+            }
+            long left = waitMs - watch.ElapsedMilliseconds;
+            if (left <= 0)
+            {
+                var timeout = ActFail(state != "missing" && lastCount > 1 ? "ambiguous_target" : "condition_timeout", "failed",
+                    $"The control did not reach '{state}' within {waitMs} ms (last check: {lastCount} match(es), search {(lastComplete ? "complete" : "incomplete")}"
+                    + (state != "missing" ? "; the selector must match exactly one control)." : ")."));
+                timeout["waitedMs"] = watch.ElapsedMilliseconds;
+                return timeout;
+            }
+            Thread.Sleep((int)Math.Min(left, backoff[Math.Min(attempt++, backoff.Length - 1)]));
+        }
+    }
+}

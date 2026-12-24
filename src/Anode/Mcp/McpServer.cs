@@ -364,6 +364,19 @@ internal sealed class McpServer : IDisposable
 
     private static JsonObject Present(string toolName, JsonObject? result, string protocol)
     {
+        // seat_act keeps its structured evidence (steps, windowsDiff, observation) even when a screenshot is attached.
+        if (toolName == "seat_act" && result?.Str("summary") is { } actSummary)
+        {
+            var structuredAct = (JsonObject)result.DeepClone();
+            structuredAct.Remove("summary");
+            var actContent = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = actSummary });
+            if (structuredAct.Obj("screenshot") is { } actShot && actShot.Str("data") is { } actImage)
+            {
+                actContent.Add(new JsonObject { ["type"] = "image", ["data"] = actImage, ["mimeType"] = actShot.Str("mimeType") ?? "image/jpeg" });
+                actShot.Remove("data");
+            }
+            return new JsonObject { ["content"] = actContent, ["structuredContent"] = structuredAct };
+        }
         if (result?.Str("summary") is { } summary)
         {
             var block = new JsonObject { ["type"] = "text", ["text"] = summary };

@@ -299,6 +299,10 @@ internal static class McpChecks
             {
                 ["steps"] = new JsonArray(new JsonObject { ["action"] = "wait", ["ms"] = 10 })
             },
+            "seat_act" => new JsonObject
+            {
+                ["steps"] = new JsonArray(new JsonObject { ["action"] = "wait_ms", ["ms"] = 10 })
+            },
             "seat_display" => new JsonObject { ["width"] = 1280, ["height"] = 720 },
             _ => new JsonObject()
         };

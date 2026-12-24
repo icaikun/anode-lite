@@ -6,7 +6,7 @@ using Anode.Core.Bridge;
 namespace Anode.Core.Desktop;
 
 /// <summary>Runs only in a disposable MTA worker inside the verified child session.</summary>
-internal static class AccessibilityReader
+internal static partial class AccessibilityReader
 {
     private static readonly TreeWalker Walker = TreeWalker.ControlViewWalker;
     private static readonly (AutomationProperty Available, AutomationPattern Pattern, string[] Actions)[] Patterns =
@@ -207,6 +207,8 @@ internal static class AccessibilityReader
                     var node = Describe(current.Element, runtimeId, current.Path, null, ref textBudget, sessionCache);
                     node["id"] = "e" + elements.Count;
                     elements.Add(node);
+                    // The limit is reached: expanding this control's children would only cost UIA round trips.
+                    if (elements.Count >= limit) { truncated = true; break; }
                 }
                 if (current.Path.Length >= depthLimit) { truncated = true; continue; }
                 int index = 0;
@@ -620,14 +622,16 @@ internal static class AccessibilityReader
         {
             // The value was already sent, so this must not read as "nothing happened".
             var unread = Performed("set_value");
+            unread["readback"] = "unavailable";
             unread["note"] = "The value was sent, but the control could not be read back (it may have gone away). Inspect again before the next action.";
             return unread;
         }
-        if (now == value) return Performed("set_value");
+        if (now == value) { var exact = Performed("set_value"); exact["readback"] = "exact"; return exact; }
         if (now != before)
         {
             // An app may reformat what it was given, for example a number field that adds its separators.
             var changed = Performed("set_value");
+            changed["readback"] = "changed";
             changed["value"] = Clip(now, 500);
             changed["note"] = "The control changed the value it was given. Observation consumed. Inspect again before the next action.";
             return changed;
@@ -658,8 +662,8 @@ internal static class AccessibilityReader
                 throw new InvalidOperationException("Refusing an accessibility element outside the seat session.");
             return;
         }
-        using var process = Process.GetProcessById(pid);
-        int session = process.SessionId;
+        // A vanished process has no session; refuse it like any element outside the seat.
+        int session = Core.Native.ProcessFacts.SessionId((uint)pid) ?? -1;
         if (cache is not null) cache[pid] = session;
         if (session != current)
             throw new InvalidOperationException("Refusing an accessibility element outside the seat session.");

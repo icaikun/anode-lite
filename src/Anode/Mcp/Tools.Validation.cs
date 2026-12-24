@@ -90,6 +90,7 @@ internal static partial class Tools
             }
         }
         if (name == "seat_kill_process" && Has("pid") == Has("name")) return "Provide exactly one of pid or name.";
+        if (name == "seat_act" && ValidateAct(arguments) is { } actProblem) return actProblem;
         if (name == "seat_type" && Core.Input.TextTyping.Problem(arguments.Str("text")!, arguments.Int("perCharMs")) is { } typing) return typing;
         if (name == "seat_sequence")
         {

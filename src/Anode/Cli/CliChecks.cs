@@ -276,7 +276,7 @@ internal static class CliChecks
         string flat = Regex.Replace(full, @"\s+", " ");
         foreach (string text in new[] { "not a security sandbox", "anode start --hidden", "anode doctor", "anode configure",
             "report seat capture and known input blockers", "anode selftest --quick", "ignores leases", "anode help <command>",
-            "Agents: anode guide", "| Out-Host", "Exit codes:", "1223", "seat_find, seat_read, seat_fill, seat_sequence and seat_drag are MCP-only", "seat_observe = inspect",
+            "Agents: anode guide", "| Out-Host", "Exit codes:", "1223", "seat_find, seat_read, seat_fill, seat_sequence, seat_act and seat_drag are MCP-only", "seat_observe = inspect",
             "ANODE_CHANNEL", "one seat per session",
             Links.Readme, Links.Troubleshooting, @"C:\project " })
             Require(flat.Contains(text, StringComparison.Ordinal), $"full help lacks '{text.Trim()}'");

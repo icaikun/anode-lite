@@ -33,6 +33,42 @@ internal static class ScreenCapture
     }
 
     /// <summary>
+    /// A 64-bit fingerprint of every pixel in the region (whole seat when null), for wait_pixels. Not cryptographic:
+    /// it only has to change when any pixel changes. A failed capture throws; it must never read as "stable".
+    /// </summary>
+    public static ulong Fingerprint(Rectangle? region = null)
+    {
+        Rectangle source = region is Rectangle r ? Rectangle.Intersect(SeatBounds(), r) : SeatBounds();
+        if (source.Width <= 0 || source.Height <= 0)
+            throw new InvalidOperationException("The fingerprint region lies outside the seat's screen.");
+        using var raw = new Bitmap(source.Width, source.Height, PixelFormat.Format32bppArgb);
+        using (var graphics = Graphics.FromImage(raw))
+        {
+            try { graphics.CopyFromScreen(source.Location, Point.Empty, source.Size, CopyPixelOperation.SourceCopy); }
+            catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode is 6 or 5)
+            {
+                throw new InvalidOperationException(UnavailableMessage(IsSessionDisconnected()), ex);
+            }
+        }
+        var data = raw.LockBits(new Rectangle(Point.Empty, source.Size), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            ulong hash = 14695981039346656037UL;
+            int rowBytes = source.Width * 4;
+            var row = new byte[rowBytes];
+            for (int y = 0; y < source.Height; y++)
+            {
+                Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, rowBytes);
+                var words = MemoryMarshal.Cast<byte, ulong>(row);
+                foreach (ulong w in words) { hash ^= w; hash *= 1099511628211UL; }
+                for (int i = words.Length * 8; i < rowBytes; i++) { hash ^= row[i]; hash *= 1099511628211UL; }
+            }
+            return hash;
+        }
+        finally { raw.UnlockBits(data); }
+    }
+
+    /// <summary>
     /// Fast point-in-time capture availability probe: copies a tiny corner patch without
     /// allocating a full-screen bitmap, downscaling or PNG-encoding.
     /// </summary>

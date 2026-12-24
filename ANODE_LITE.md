@@ -22,7 +22,13 @@ A streamlined, high-throughput custom fork of [skulitom/Anode](https://github.co
    - `seat_capabilities`: lightweight `16×16` `corner_patch` capture probe without full-screen scaling or PNG encoding.
    - `AnodeDaemon`: direct independent pipe connection for `shutdown` so stop bypasses queued requests.
    - `RdpViewer`: lightweight `PerformanceFlags` (`0xA5`: disables wallpaper, menu animations, and cursor shadow while preserving theming, full-window drag, and font smoothing).
-5. **Trimmed Surface (`41 → 30` MCP Tools, `-8,130` LoC)**
+   - Native process facts (`ProcessIdToSessionId`, `GetProcessTimes`, `QueryFullProcessImageName`) replace per-call process snapshots: `seat_windows` 583 → 5 ms, `seat_read` 123 → 27 ms, observe without screenshot 208 → 79 ms. `seat_observe` now defaults to JPEG.
+5. **`seat_act`: one verified plan per task (fewest model round trips)**
+   - 1–20 steps in one call: UIA `invoke` / `set_value` / `set_toggle` / `select` / `expand` / `collapse` / `focus`, input `click` / `type` / `key` / `scroll`, and waits `wait_window` / `wait_control` / `wait_pixels` / `wait_ms`.
+   - Every target is re-resolved and proven unique when its step runs; a fixed foreground guard (moved only by an explicit `wait_window state=foreground`) blocks unexpected window switches and modal dialogs; each step reports `verified` / `dispatched` / `effect_unknown` / `failed` / `not_started`, and nothing is ever replayed.
+   - Returns the per-step trace, `windowsDiff`, the foreground window, optional `observeAfter` snapshot, and a JPEG when a plan stops early. Example: a 10-step Calculator task runs in about 1 s in one call instead of 15 calls.
+   - The first launch in a fresh seat waits for the Explorer shell, so packaged apps no longer stick on their splash screen.
+6. **Trimmed Surface (`41 → 31` MCP Tools, `-8,130` LoC)**
    - Removed unused subsystems from source, CLI, MCP, and NuGet dependencies: **Steam**, **Gamepad/ViGEm** (`Nefarius.ViGEm.Client`), **Remote Audio** (`NAudio.Wasapi`), **Android Emulator & Studio**, and built-in **`seat_browser`** (use headless Chrome DevTools MCP or Playwright for web automation).
 
 ## Optional Startup Isolation Helper (`tools/console-only/ConsoleOnly.cs`)

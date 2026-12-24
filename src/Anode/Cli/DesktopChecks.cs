@@ -629,6 +629,46 @@ internal static class DesktopChecks
         return "Layout Guard fingerprint, region crop, seat_observe format, seat_sequence validation, seat_find/seat_read/seat_fill dispatch, stopped-batch propagation and live UIA verified";
     }
 
+    public static string ActValidation()
+    {
+        JsonObject Plan(params JsonObject[] steps) => new() { ["steps"] = new JsonArray(steps.Select(s => (JsonNode)s).ToArray()) };
+        JsonObject Win(string process) => new() { ["process"] = process };
+        JsonObject Ctl(string automationId) => new() { ["automationId"] = automationId };
+        var valid = Plan(
+            new JsonObject { ["action"] = "invoke", ["window"] = Win("notepad"), ["control"] = Ctl("Save") },
+            new JsonObject { ["action"] = "wait_window", ["window"] = new JsonObject { ["titleContains"] = "Save As" }, ["state"] = "foreground", ["timeoutMs"] = 5000 },
+            new JsonObject { ["action"] = "set_value", ["window"] = new JsonObject { ["titleContains"] = "Save As" }, ["control"] = Ctl("FileName"), ["value"] = "a.txt" },
+            new JsonObject { ["action"] = "key", ["keys"] = "enter" },
+            new JsonObject { ["action"] = "wait_control", ["window"] = Win("notepad"), ["control"] = Ctl("Status"), ["state"] = "exists" },
+            new JsonObject { ["action"] = "wait_pixels", ["mode"] = "change_then_stable", ["region"] = new JsonObject { ["x"] = 0, ["y"] = 0, ["width"] = 100, ["height"] = 100 } },
+            new JsonObject { ["action"] = "click", ["window"] = Win("notepad"), ["control"] = Ctl("Close") },
+            new JsonObject { ["action"] = "set_toggle", ["window"] = Win("notepad"), ["control"] = Ctl("WordWrap"), ["on"] = true });
+        Require(Tools.ValidateArguments("seat_act", valid) is null, "A valid seat_act plan was rejected: " + Tools.ValidateArguments("seat_act", valid));
+        (JsonObject Plan, string Why)[] invalid =
+        {
+            (Plan(), "an empty plan"),
+            (Plan(new JsonObject { ["action"] = "invoke", ["window"] = Win("notepad") }), "a UIA step without a control"),
+            (Plan(new JsonObject { ["action"] = "invoke", ["window"] = new JsonObject(), ["control"] = Ctl("A") }), "an empty window selector"),
+            (Plan(new JsonObject { ["action"] = "invoke", ["window"] = Win("notepad"), ["control"] = new JsonObject { ["includeOffscreen"] = true } }), "an empty control selector"),
+            (Plan(new JsonObject { ["action"] = "click", ["x"] = 1, ["y"] = 2, ["window"] = Win("notepad"), ["control"] = Ctl("A") }), "a click with both coordinates and a target"),
+            (Plan(new JsonObject { ["action"] = "set_value", ["window"] = Win("notepad"), ["control"] = Ctl("A") }), "set_value without value"),
+            (Plan(new JsonObject { ["action"] = "set_toggle", ["window"] = Win("notepad"), ["control"] = Ctl("A") }), "set_toggle without on"),
+            (Plan(new JsonObject { ["action"] = "wait_window", ["window"] = Win("notepad"), ["state"] = "exists" }), "a wait_window with a control state"),
+            (Plan(new JsonObject { ["action"] = "wait_control", ["window"] = Win("notepad"), ["control"] = new JsonObject { ["textContains"] = "x" }, ["state"] = "missing" }), "missing proven by text"),
+            (Plan(new JsonObject { ["action"] = "type", ["text"] = "x", ["control"] = Ctl("A") }), "a focus check without its window"),
+            (Plan(new JsonObject { ["action"] = "key", ["keys"] = "not_a_key_xyz" }), "an unknown key"),
+            (Plan(new JsonObject { ["action"] = "wait_ms", ["ms"] = 10, ["keys"] = "enter" }), "an irrelevant field"),
+            (new JsonObject { ["budgetMs"] = 1000, ["steps"] = new JsonArray(new JsonObject { ["action"] = "wait_ms", ["ms"] = 2000 }) }, "a plan longer than its budget"),
+            (new JsonObject { ["budgetMs"] = 5000, ["steps"] = new JsonArray(new JsonObject { ["action"] = "type", ["text"] = new string('a', 400), ["perCharMs"] = 100 }) }, "typing that cannot fit its budget"),
+            (Plan(new JsonObject { ["action"] = "type", ["text"] = "a\tb", ["window"] = Win("notepad"), ["control"] = Ctl("A") }), "control-bound text with a Tab"),
+            (Plan(new JsonObject { ["action"] = "wait_pixels", ["mode"] = "stable", ["quietMs"] = 3000, ["timeoutMs"] = 1000 }), "a quiet period longer than its timeout"),
+            (new JsonObject { ["budgetMs"] = 1000, ["steps"] = new JsonArray(new JsonObject { ["action"] = "wait_ms", ["ms"] = 600 }, new JsonObject { ["action"] = "wait_pixels", ["quietMs"] = 500 }) }, "a settling wait that cannot fit its budget")
+        };
+        foreach (var (plan, why) in invalid)
+            Require(Tools.ValidateArguments("seat_act", plan) is not null, $"seat_act accepted {why}.");
+        return $"1 valid 8-step plan accepted; {invalid.Length} invalid plans refused before any step";
+    }
+
     public static async Task<string> WorkerWarmReuse()
     {
         static ProcessStartInfo LoopFactory()

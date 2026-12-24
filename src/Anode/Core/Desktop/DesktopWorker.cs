@@ -190,6 +190,8 @@ internal static class DesktopWorker
             "fill" => AccessibilityReader.Fill(target, request["items"]?.AsArray() ?? throw new ArgumentException("Missing items."), request),
             "element" => AccessibilityReader.Act(target, request.Obj("element") ?? throw new ArgumentException("Missing element."), request),
             "window" => WindowAccess.Act(target, request.Str("action") ?? "", request),
+            "act_uia" => AccessibilityReader.ActStep(target, request),
+            "act_wait_control" => AccessibilityReader.WaitControl(target, request),
             _ => throw new ArgumentException("Unknown desktop worker operation.")
         };
     }
@@ -207,6 +209,8 @@ internal static class DesktopWorker
 
     internal static TimeSpan TimeoutFor(JsonObject request)
     {
+        if (request.Str("op") is "act_uia" or "act_wait_control")
+            return TimeSpan.FromMilliseconds(Math.Clamp(request.Int("actTimeoutMs") ?? 10_000, 500, 30_000));
         int timeoutMs = request.Str("op") == "fill"
             ? Math.Clamp(request.Int("budgetMs") is int b ? b + 3000 : (request["items"] as JsonArray)?.Count * 2500 ?? 10_000, 10_000, 32_000)
             : 10_000;
@@ -216,7 +220,7 @@ internal static class DesktopWorker
     internal static string TimeoutMessage(string? op, TimeSpan timeout)
     {
         int seconds = Math.Max(1, (int)Math.Round(timeout.TotalSeconds));
-        return op is "element" or "window" or "fill"
+        return op is "element" or "window" or "fill" or "act_uia"
             ? $"The app did not finish the action within {seconds} seconds. Earlier or current actions may already have taken effect. Inspect again; do not replay it."
             : $"The app's accessibility provider did not respond within {seconds} seconds. The seat remains available; inspect another window or try a smaller tree.";
     }
@@ -609,8 +613,8 @@ internal sealed class DesktopWorkerClient : IDisposable
         if (DateTime.UtcNow - instance.StartedUtc >= _maxLifetime) return true;
         try
         {
-            instance.Process.Refresh();
-            if (instance.Process.PrivateMemorySize64 >= _maxPrivateBytes) return true;
+            // Process.PrivateMemorySize64 snapshots every process on the machine; read this worker's counters directly.
+            if (Core.Native.ProcessFacts.PrivateBytes(instance.Process.SafeHandle) >= _maxPrivateBytes) return true;
         }
         catch { return true; }
         return false;

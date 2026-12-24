@@ -132,6 +132,7 @@ internal static class SelfTest
         Check(results, "desktop ignored set_value", DesktopChecks.IgnoredValues);
         Check(results, "desktop repeated elements", DesktopChecks.RepeatedElements);
         Check(results, "desktop find/read/fill/guard", () => DesktopChecks.FindReadFillAndLayoutGuard().GetAwaiter().GetResult());
+        Check(results, "seat_act plan validation", DesktopChecks.ActValidation);
         Check(results, "execution output", DevelopmentChecks.Output);
         Check(results, "execution jobs", () => DevelopmentChecks.Jobs().GetAwaiter().GetResult());
         Check(results, "execution job tail", () => DevelopmentChecks.JobTail().GetAwaiter().GetResult());

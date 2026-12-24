@@ -100,7 +100,7 @@ internal static partial class Tools
             Schema(("windowId", "string", "Window ID returned by seat_windows.", true),
                 ("includeScreenshot", "boolean", "Include the seat image when available. Default true.", false),
                 ("maxWidth", "integer", "Maximum image width. Default 1280; coordinates remain seat pixels.", false),
-                ("format", "string", "Screenshot format: png (default) or jpeg (smaller and faster for layout scans).", false),
+                ("format", "string", "Screenshot format: jpeg (default, about 17x smaller) or png (dense small text, OCR or pixel checks).", false),
                 ("quality", "integer", "JPEG quality, 1 to 100. Default 80.", false),
                 ("maxElements", "integer", "Maximum controls to visit, 1-500. Default 200.", false),
                 ("maxDepth", "integer", "Maximum tree depth, 0-20. Default 8.", false),
@@ -295,6 +295,17 @@ internal static partial class Tools
             + "and optionally returns one final screenshot (JPEG by default) plus a fresh frameId.",
             SequenceSchema()),
 
+        new("seat_act", "Anode: run a verified multi-step UI plan in one call", "input.act", false, Effect.Action,
+            "Run a whole UI plan of 1-20 steps in ONE call instead of one tool call per step: UIA actions (invoke, set_value, set_toggle, select, expand, collapse, focus), "
+            + "mouse/keyboard (click at x,y or at a control, type, key, scroll) and condition waits (wait_window appear/disappear/foreground, "
+            + "wait_control exists/missing/enabled/disabled, wait_pixels change/stable/change_then_stable, wait_ms). Targets are resolved by selector at execution time "
+            + "(window: windowId or process/titleContains/foreground; control: automationId/name/nameContains/role/textContains) and must be unique, or the step stops "
+            + "with ambiguous_target/target_unproven. The foreground window is a fixed baseline: any window the plan opens or switches to must be awaited with "
+            + "wait_window (state foreground) before the next mouse/keyboard or UIA step, otherwise the plan stops with window_changed. Every step reports its effect "
+            + "(verified, dispatched, effect_unknown, failed, not_started); the plan stops at the first failure and never replays. Returns per-step evidence, "
+            + "windowsDiff and the foreground window; observeAfter adds a fresh snapshot usable with seat_element/seat_read/seat_fill; a JPEG is attached on failure.",
+            ActSchema()),
+
         // Showing the viewer puts a window on the user's screen, so it keeps prompting.
         new("seat_show", "Anode: show the viewer window", "seat.show", false, Effect.Action,
             "Show the viewer window, which displays Anode's background Windows desktop (the seat) on the user's screen, when the user wants to watch or interact. "
@@ -354,7 +365,8 @@ internal static partial class Tools
     internal static bool Looks(string op, JsonObject arguments, JsonObject? result) => op is "screenshot" or "desktop.observe"
         || op == "desktop.windows" && arguments["query"] is null && arguments["pid"] is null
         || op == "desktop.wait" && result?.Bool("matched") == true
-        || op == "input.sequence" && result?.Obj("screenshot") is not null;
+        || op == "input.sequence" && result?.Obj("screenshot") is not null
+        || op == "input.act" && (result?.Obj("screenshot") is not null || result?.Obj("observation")?.Str("snapshotId") is not null);
 
     /// <summary>Whether an operation only reads, as its tool's read-only hint says: stopping it partway changed nothing.</summary>
     internal static bool ReadsOnly(string op) => All.Any(tool => tool.Op == op && tool.Effect == Effect.ReadOnly);
@@ -430,6 +442,105 @@ internal static partial class Tools
         var property = schema["properties"]![field]!;
         property["minimum"] = minimum;
         property["maximum"] = maximum;
+        return schema;
+    }
+
+    private static JsonObject ActSchema()
+    {
+        static JsonObject Str(string d) => new() { ["type"] = "string", ["description"] = d };
+        static JsonObject Int(string d, int min, int max) => new() { ["type"] = "integer", ["description"] = d, ["minimum"] = min, ["maximum"] = max };
+        static JsonObject Bool(string d) => new() { ["type"] = "boolean", ["description"] = d };
+        JsonObject WindowSelector() => new()
+        {
+            ["type"] = "object", ["additionalProperties"] = false,
+            ["description"] = "Window selector: windowId, or process and/or titleContains, optionally foreground=true. Must match exactly one seat window.",
+            ["properties"] = new JsonObject
+            {
+                ["windowId"] = Str("Window ID from seat_windows or an earlier result."),
+                ["process"] = Str("Exact process name without .exe, case-insensitive."),
+                ["titleContains"] = Str("Case-insensitive substring of the window title."),
+                ["foreground"] = Bool("Only the current foreground window.")
+            }
+        };
+        var control = new JsonObject
+        {
+            ["type"] = "object", ["additionalProperties"] = false,
+            ["description"] = "Control selector, AND-matched; must resolve to exactly one control in the window.",
+            ["properties"] = new JsonObject
+            {
+                ["automationId"] = Str("Exact automation ID."), ["name"] = Str("Exact accessible name."),
+                ["nameContains"] = Str("Case-insensitive substring of the name."), ["role"] = Str("Role such as Button, Edit, CheckBox."),
+                ["textContains"] = Str("Case-insensitive substring of name or value."), ["includeOffscreen"] = Bool("Also match offscreen controls. Default false.")
+            }
+        };
+        var step = new JsonObject
+        {
+            ["type"] = "object", ["additionalProperties"] = false, ["required"] = new JsonArray("action"),
+            ["properties"] = new JsonObject
+            {
+                ["action"] = new JsonObject
+                {
+                    ["type"] = "string", ["description"] = "Step type.",
+                    ["enum"] = new JsonArray("invoke", "set_value", "set_toggle", "select", "expand", "collapse", "focus",
+                        "click", "type", "key", "scroll", "wait_window", "wait_control", "wait_pixels", "wait_ms")
+                },
+                ["window"] = WindowSelector(), ["control"] = control.DeepClone(),
+                ["value"] = Str("set_value: replacement text, up to 16000 characters; read back and must match exactly unless allowReformat."),
+                ["allowReformat"] = Bool("set_value: accept a value the app reformats. Default false."),
+                ["on"] = Bool("set_toggle: desired state, true = on."),
+                ["x"] = Int("click: X in seat pixels (instead of window+control).", -8192, 8192),
+                ["y"] = Int("click: Y in seat pixels.", -8192, 8192),
+                ["button"] = new JsonObject { ["type"] = "string", ["description"] = "click: mouse button.", ["enum"] = new JsonArray("left", "right", "middle") },
+                ["count"] = Int("click: 1 or 2.", 1, 2),
+                ["holdMs"] = Int("click/key hold, ms.", 1, 1000),
+                ["text"] = Str("type: literal text, 1-500 characters. Optional window+control proves focus first."),
+                ["perCharMs"] = Int("type: ms between characters. Default 15.", 0, 100),
+                ["keys"] = Str("key: key or chord such as enter or ctrl+s."),
+                ["amount"] = Int("scroll: wheel notches, non-zero, negative scrolls down.", -50, 50),
+                ["horizontal"] = Bool("scroll: sideways."),
+                ["state"] = new JsonObject
+                {
+                    ["type"] = "string",
+                    ["description"] = "wait_window: appear, disappear or foreground. wait_control: exists, missing, enabled or disabled.",
+                    ["enum"] = new JsonArray("appear", "disappear", "foreground", "exists", "missing", "enabled", "disabled")
+                },
+                ["bind"] = Bool("wait_window: make the matched foreground window the new baseline. Default true."),
+                ["timeoutMs"] = Int("Wait limit in ms. Default 10000 (wait_pixels 5000).", 100, 20000),
+                ["mode"] = new JsonObject
+                {
+                    ["type"] = "string", ["description"] = "wait_pixels: change, stable or change_then_stable (default).",
+                    ["enum"] = new JsonArray("change", "stable", "change_then_stable")
+                },
+                ["region"] = new JsonObject
+                {
+                    ["type"] = "object", ["additionalProperties"] = false, ["required"] = new JsonArray("x", "y", "width", "height"),
+                    ["description"] = "wait_pixels: region in seat pixels; whole seat when omitted.",
+                    ["properties"] = new JsonObject
+                    {
+                        ["x"] = Int("Left.", 0, 8192), ["y"] = Int("Top.", 0, 8192),
+                        ["width"] = Int("Width.", 16, 8192), ["height"] = Int("Height.", 16, 8192)
+                    }
+                },
+                ["quietMs"] = Int("wait_pixels: unchanged time that counts as stable. Default 200.", 50, 2000),
+                ["ms"] = Int("wait_ms: fixed wait.", 10, 5000)
+            }
+        };
+        var schema = Schema(
+            ("budgetMs", "integer", "Whole-plan time budget, 1000-45000 ms. Default 20000.", false),
+            ("screenshotOnFailure", "boolean", "Attach a JPEG when the plan stops early. Default true.", false),
+            ("screenshotAfter", "boolean", "Attach a JPEG after a successful plan. Default false.", false))
+            .Bounded("budgetMs", 1000, 45000);
+        schema["properties"]!["steps"] = new JsonObject
+        {
+            ["type"] = "array", ["description"] = "1-20 ordered steps executed in this one call.", ["items"] = step
+        };
+        schema["properties"]!["observeAfter"] = new JsonObject
+        {
+            ["type"] = "object", ["additionalProperties"] = false, ["required"] = new JsonArray("window"),
+            ["description"] = "After a successful plan, return a fresh snapshot of this window (no screenshot).",
+            ["properties"] = new JsonObject { ["window"] = WindowSelector(), ["maxElements"] = Int("Controls to visit, 1-150. Default 80.", 1, 150) }
+        };
+        schema["required"] = new JsonArray("steps");
         return schema;
     }
 

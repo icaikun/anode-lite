@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json.Nodes;
 using Anode.Core.Session;
+using Anode.Core.Native;
 using Win = Anode.Core.Native.Native;
 
 namespace Anode.Core.Desktop;
@@ -43,14 +44,17 @@ internal static class WindowAccess
     [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int length);
 
-    public static WindowTarget Identify(IntPtr handle)
+    public static WindowTarget Identify(IntPtr handle) => Identify(handle, null);
+
+    /// <summary>Identifies a window; <paramref name="cache"/> shares process facts within one call only.</summary>
+    internal static WindowTarget Identify(IntPtr handle, Dictionary<uint, ProcessFacts.Info>? cache)
     {
         if (!IsWindow(handle)) throw new InvalidOperationException("That window has closed. List seat windows again.");
         GetWindowThreadProcessId(handle, out uint pid);
-        using var process = Process.GetProcessById(checked((int)pid));
-        if (process.SessionId != (int)ChildSession.CurrentSessionId())
+        var info = ProcessFacts.Get(pid, cache);
+        if (ProcessFacts.Session(info) != (int)ChildSession.CurrentSessionId())
             throw new InvalidOperationException("Refusing a window outside the seat session.");
-        return new WindowTarget(handle.ToInt64(), process.Id, process.StartTime.ToUniversalTime().Ticks);
+        return new WindowTarget(handle.ToInt64(), checked((int)pid), ProcessFacts.StartTicksUtc(info));
     }
 
     public static IntPtr Verify(WindowTarget target)
@@ -61,46 +65,72 @@ internal static class WindowAccess
         return handle;
     }
 
-    public static JsonArray List()
+    public static JsonArray List() => List(out _);
+
+    /// <param name="complete">False when a visible window could not be identified or the list was cut at 256, so
+    /// absence from it proves nothing.</param>
+    public static JsonArray List(out bool complete)
     {
         var windows = new JsonArray();
+        var cache = new Dictionary<uint, ProcessFacts.Info>();
+        bool unreadable = false;
         EnumWindows((handle, _) =>
         {
             if (!Win.IsWindowVisible(handle)) return true;
             try
             {
-                var target = Identify(handle);
-                var window = Describe(target);
+                var target = Identify(handle, cache);
+                var window = DescribeVerified(handle, target, cache);
                 window["target"] = target.ToJson();
                 windows.Add(window);
             }
-            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            // Closed meanwhile or outside the seat: not one of the seat's windows. Anything else hides a window.
+            catch (InvalidOperationException) { }
+            catch (Exception ex) when (ex is ArgumentException or System.ComponentModel.Win32Exception) { unreadable = true; }
             return windows.Count < 256;
         }, IntPtr.Zero);
+        complete = !unreadable && windows.Count < 256;
         return windows;
     }
 
-    public static Rectangle Bounds(WindowTarget target)
+    public static Rectangle Bounds(WindowTarget target) => BoundsOf(Verify(target));
+
+    private static Rectangle BoundsOf(IntPtr handle)
     {
-        if (!GetWindowRect(Verify(target), out var rect)) throw Win.LastError("Cannot read seat window bounds");
+        if (!GetWindowRect(handle, out var rect)) throw Win.LastError("Cannot read seat window bounds");
         return Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
     }
 
-    public static JsonObject Describe(WindowTarget target)
+    public static JsonObject Describe(WindowTarget target) => DescribeVerified(Verify(target), target, null);
+
+    /// <summary>Describes a window whose identity the caller verified in this same call.</summary>
+    private static JsonObject DescribeVerified(IntPtr handle, WindowTarget target, Dictionary<uint, ProcessFacts.Info>? cache)
     {
-        var handle = Verify(target);
-        using var process = Process.GetProcessById(target.Pid);
         var title = new StringBuilder(1024);
         Win.GetWindowText(handle, title, title.Capacity);
         var className = new StringBuilder(256);
         GetClassName(handle, className, className.Capacity);
+        string name = ProcessFacts.Name(ProcessFacts.Get((uint)target.Pid, cache))
+            ?? throw new InvalidOperationException("That window's process has exited. List seat windows again.");
         return new JsonObject
         {
-            ["pid"] = target.Pid, ["process"] = process.ProcessName, ["title"] = title.ToString(),
-            ["className"] = className.ToString(), ["bounds"] = RectangleJson(Bounds(target)),
-            ["foreground"] = Win.GetForegroundWindow() == handle, ["enabled"] = IsWindowEnabled(handle),
+            ["pid"] = target.Pid, ["process"] = name, ["title"] = title.ToString(),
+            ["className"] = className.ToString(), ["bounds"] = RectangleJson(BoundsOf(handle)),
+            ["foreground"] = ForegroundRoot() == handle, ["enabled"] = IsWindowEnabled(handle),
             ["minimized"] = IsIconic(handle), ["maximized"] = IsZoomed(handle)
         };
+    }
+
+    /// <summary>
+    /// The top-level window that holds the foreground. GetForegroundWindow can return a child control after an
+    /// accessibility SetFocus on a Win32 child (seen with a dialog's OK button), so every comparison uses the root.
+    /// </summary>
+    public static IntPtr ForegroundRoot()
+    {
+        var foreground = Win.GetForegroundWindow();
+        if (foreground == IntPtr.Zero) return IntPtr.Zero;
+        var root = Win.GetAncestor(foreground, 2); // GA_ROOT
+        return root == IntPtr.Zero ? foreground : root;
     }
 
     public static JsonObject RectangleJson(Rectangle value) => new()
@@ -121,7 +151,7 @@ internal static class WindowAccess
     public static string LayoutFingerprint(Size screenSize)
     {
         var entries = new List<(long Handle, int Pid, Rectangle Bounds, bool Foreground, bool Maximized)>();
-        IntPtr foreground = Win.GetForegroundWindow();
+        IntPtr foreground = ForegroundRoot();
         uint currentSession = ChildSession.CurrentSessionId();
         var pidSessions = new Dictionary<uint, int>();
         EnumWindows((handle, _) =>
@@ -130,12 +160,7 @@ internal static class WindowAccess
             GetWindowThreadProcessId(handle, out uint pid);
             if (!pidSessions.TryGetValue(pid, out int session))
             {
-                try
-                {
-                    using var proc = Process.GetProcessById(checked((int)pid));
-                    session = proc.SessionId;
-                }
-                catch { session = -1; }
+                session = ProcessFacts.SessionId(pid) ?? -1;
                 pidSessions[pid] = session;
             }
             if (session != (int)currentSession) return true;
@@ -187,7 +212,7 @@ internal static class WindowAccess
             case "focus":
                 if (IsIconic(handle)) ShowWindowAsync(handle, 9);
                 FocusVerifiedWindow(handle);
-                if (Win.GetForegroundWindow() != handle)
+                if (ForegroundRoot() != handle)
                     throw new InvalidOperationException(InputBlockReason() ?? "Windows refused focus in the seat. Inspect the current window or modal dialog.");
                 break;
             case "raise":
@@ -318,13 +343,12 @@ internal static class WindowAccess
         var result = new JsonObject
         {
             ["title"] = title.ToString(), ["process"] = "unknown", ["className"] = className.ToString(),
-            ["foreground"] = Win.GetForegroundWindow() == handle
+            ["foreground"] = ForegroundRoot() == handle
         };
         try
         {
             GetWindowThreadProcessId(handle, out uint pid);
-            using var process = Process.GetProcessById(checked((int)pid));
-            result["process"] = process.ProcessName;
+            if (ProcessFacts.Name(pid) is { } coveringName) result["process"] = coveringName;
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
         // The covering window can close during observation or fail the seat-session check.
@@ -335,7 +359,7 @@ internal static class WindowAccess
 
     private static void FocusVerifiedWindow(IntPtr handle)
     {
-        if (Win.GetForegroundWindow() == handle) return;
+        if (ForegroundRoot() == handle) return;
         bool requested = Win.SetForegroundWindow(handle);
         if (WaitForForeground(handle, requested ? 500 : 0)) return;
         WithForegroundInput(handle, () =>
@@ -357,8 +381,7 @@ internal static class WindowAccess
         // System-owned foreground helpers may deny reading process start times.
         // Session lookup needs no process handle; the action target still uses its
         // full HWND/PID/start-time reference above.
-        using var foregroundProcess = Process.GetProcessById(checked((int)owner));
-        if (foregroundProcess.SessionId != (int)ChildSession.CurrentSessionId())
+        if (ProcessFacts.SessionId(owner) != (int)ChildSession.CurrentSessionId())
             throw new InvalidOperationException("Refusing foreground input access outside the verified seat.");
         uint current = GetCurrentThreadId();
         uint targetThread = GetWindowThreadProcessId(handle, out _);
@@ -381,7 +404,7 @@ internal static class WindowAccess
         var watch = Stopwatch.StartNew();
         do
         {
-            if (Win.GetForegroundWindow() == handle) return true;
+            if (ForegroundRoot() == handle) return true;
             if (watch.ElapsedMilliseconds >= milliseconds) break;
             Thread.Sleep(20);
         } while (true);

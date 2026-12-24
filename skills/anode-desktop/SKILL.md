@@ -152,7 +152,33 @@ displays: 1366x768, 1920x1080 at 100% and 150%, 2560x1440 at 125%, 3840x2160 at 
 - Use `seat_fill` to execute 1-20 control actions (`set_value`, `toggle`, `select`, `invoke`, `set_range`) in one supervised worker with per-step verification and automatic modal-dialog stop.
 - For visual fallback, `seat_screenshot` supports optional `x`/`y`/`width`/`height` region zoom and returns a `frameId` you can pass to `seat_click` or `seat_sequence` for Layout Guard protection (`gui_frame_stale`).
 - Use `seat_sequence` for multi-step mouse/keyboard chains (`click`, `move`, `type`, `key`, `scroll`, `wait`) in one turn with `frameId` pre-check, automatic `stopOnWindowChange` / modal-dialog brake, and an optional final screenshot (JPEG by default).
-- `seat_observe` supports `format: "jpeg"` (lighter/faster layout scans) or `"png"` (default, crisp small text/OCR).
+- `seat_observe` returns a JPEG screenshot by default (about 17x smaller); pass `format: "png"` for dense small text/OCR, or `includeScreenshot: false` for pure UIA work.
+
+## One call per task with `seat_act` (fewest model round trips)
+
+Each tool call costs a model round trip, which is far slower than the call itself. Once you have looked at the
+desktop and know the selectors, put the whole flow into one `seat_act` plan instead of one call per step:
+
+- Steps: UIA `invoke` / `set_value` / `set_toggle{on}` / `select` / `expand` / `collapse` / `focus`; input `click` (at x,y or at a
+  control's clickable point), `type`, `key`, `scroll`; waits `wait_window` (appear / disappear / foreground), `wait_control`
+  (exists / missing / enabled / disabled), `wait_pixels` (change / stable / change_then_stable), `wait_ms`.
+- Targets are selectors resolved when the step runs (`window`: windowId or process/titleContains; `control`: automationId,
+  name, nameContains, role, textContains). They must match exactly one target, or the step stops with `ambiguous_target` /
+  `target_unproven` before acting. `wait_control` `exists` / `enabled` / `disabled` follow the same rule (exactly one match).
+- The foreground window at plan start is the baseline. Any window the plan opens or switches to (a dialog, a focus step on
+  another window, a click that brings one forward) must be awaited with `wait_window` `state: "foreground"` before the next
+  step; otherwise the plan stops with `window_changed`. Expected dialogs therefore always appear in the plan explicitly.
+- Prefer waits on real conditions (`wait_control`, `wait_window`) over `wait_ms`. A plan has no launch step: start the app
+  with `seat_run` first, then make the plan's first step a `wait_window` (`state: "foreground"`) for its window.
+- Every non-wait step needs a foreground window to guard against; a plan of actions with nothing in front stops with
+  `no_foreground_window`. Text bound to a control (`type` with window+control) cannot contain Tab or line breaks; focus is
+  re-checked after typing and a move stops the plan with `focus_moved`.
+- Read `effect` on every step: `verified`, `dispatched`, `effect_unknown`, `failed`, `not_started`. The plan stops at the
+  first failure. `retrySafe: true` means the whole plan can be sent again unchanged; `stoppedStepRetrySafe: true` means
+  resuming from `stoppedAt` repeats no input (`remaining` counts the stopped step). Never replay `dispatched` or
+  `effect_unknown` steps; inspect.
+- The result carries per-step evidence, `windowsDiff` and the foreground window; pass `observeAfter` to get a fresh snapshot for
+  the next call, so you do not need an extra `seat_observe`. A JPEG is attached when a plan stops early.
 
 ## Finish and handle blockers
 

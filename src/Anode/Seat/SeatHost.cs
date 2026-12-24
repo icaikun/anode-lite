@@ -25,7 +25,7 @@ namespace Anode.Seat;
 /// It serves one named pipe and speaks the same newline-delimited JSON as everything
 /// else. It dies when the seat is logged off, which is the intended way to stop it.
 /// </summary>
-internal static class SeatHost
+internal static partial class SeatHost
 {
     private static readonly ManualResetEventSlim Stopping = new(false);
     private static readonly Stopwatch Uptime = Stopwatch.StartNew();
@@ -149,6 +149,8 @@ internal static class SeatHost
                 request.Int("perCharMs"), request.Int("timeoutMs") ?? 60_000, cancel);
         if (op == "input.sequence")
             return ExecuteSequence(request, cancel);
+        if (op == "input.act")
+            return await ExecuteActAsync(request, cancel).ConfigureAwait(false);
         return desktop ? await Desktop.HandleAsync(op, request, cancel).ConfigureAwait(false) : Dispatch(op, request, cancel);
     }
 
@@ -378,11 +380,27 @@ internal static class SeatHost
                 if (argument is not null) info.ArgumentList.Add(argument.ToString());
 
         var waited = Stopwatch.StartNew();
-        var start = StartOffThread(launch ?? Process.Start, info);
+        // A seat reports ready once its host answers, which can be before Explorer has finished building the desktop.
+        // Packaged apps (Calculator, Settings) launched in that window can stay on their splash screen, so the first
+        // launch waits for the shell; later launches pay nothing. An injected launcher (tests) skips the real desktop.
+        if (launch is null)
+        {
+            if (!WaitForShellOnce(cancel))
+                return JsonLine.Fail($"The request ended while the seat's desktop was still starting; {path} was not started.");
+            // Packaged apps start through a shell broker; without a foreground grant they can stay on their splash window
+            // in a seat that has no foreground window yet. The grant only affects this seat's session.
+            if (!Core.Native.Native.AllowSetForegroundWindow(Core.Native.Native.ASFW_ANY))
+                Log.Info("seat foreground grant before launch was refused");
+        }
+        // Nothing starts once the request has ended; a start already handed to Windows cannot be taken back.
+        if (cancel.IsCancellationRequested)
+            return JsonLine.Fail($"The request ended before {path} was started; it was not started.");
+        var start = StartOffThread(launch ?? Process.Start, info, cancel);
         bool finished;
         try { finished = start.Wait(wait ?? LaunchWait, cancel); }
         catch (OperationCanceledException) { finished = false; }
         catch (AggregateException) { finished = true; }
+        if (start.IsCanceled) return JsonLine.Fail($"The request ended before {path} was started; it was not started.");
         if (finished)
         {
             // A failed start reaches the caller as its own exception, as it did when the start ran on this thread.
@@ -391,7 +409,9 @@ internal static class SeatHost
             return JsonLine.Ok(new JsonObject { ["pid"] = pid, ["path"] = path, ["session"] = session, ["agentId"] = request.Str("agentId") });
         }
 
-        _ = start.ContinueWith(done => Log.Info(done.IsFaulted
+        _ = start.ContinueWith(done => Log.Info(done.IsCanceled
+            ? $"seat launch of {path} was not started: the request ended first"
+            : done.IsFaulted
             ? $"seat launch of {path} failed after it was answered: {done.Exception!.InnerException!.Message}"
             : $"seat launched after a wait: {path} (pid {done.Result?.ToString() ?? "none"})"), TaskScheduler.Default);
         Log.Info($"seat launch pending: {path}");
@@ -410,13 +430,14 @@ internal static class SeatHost
     /// downloaded file on the thread that asks it to open the file, and waits there until someone answers. On the
     /// host's request thread that froze every later desktop request until the host was killed (B-059).
     /// </summary>
-    private static Task<int?> StartOffThread(Func<ProcessStartInfo, Process?> launch, ProcessStartInfo info)
+    private static Task<int?> StartOffThread(Func<ProcessStartInfo, Process?> launch, ProcessStartInfo info, CancellationToken cancel = default)
     {
         var done = new TaskCompletionSource<int?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
             try
             {
+                if (cancel.IsCancellationRequested) { done.TrySetCanceled(cancel); return; }
                 using var started = launch(info);
                 done.TrySetResult(started?.Id);
             }
@@ -479,7 +500,7 @@ internal static class SeatHost
         int maxWidth = args.Int("maxWidth") ?? 1280;
         int quality = args.Int("quality") ?? 80;
 
-        IntPtr initialFg = Core.Native.Native.GetForegroundWindow();
+        IntPtr initialFg = WindowAccess.ForegroundRoot();
         if (stopOnWindowChange && initialFg == IntPtr.Zero)
         {
             var noFg = JsonLine.Fail("No foreground window is available to guard. Focus the target window first, or set stopOnWindowChange=false.");
@@ -492,7 +513,7 @@ internal static class SeatHost
             if (!stopOnWindowChange) return null;
             if (WindowAccess.HasOwnedModalDialog(initialFg))
                 return ("modal_opened", "A modal dialog blocked the active window.");
-            IntPtr fgNow = Core.Native.Native.GetForegroundWindow();
+            IntPtr fgNow = WindowAccess.ForegroundRoot();
             if (fgNow == IntPtr.Zero)
                 return ("window_changed", "Foreground window became unavailable during sequence.");
             if (fgNow != initialFg)

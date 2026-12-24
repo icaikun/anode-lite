@@ -439,16 +439,36 @@ internal sealed class AnodeDaemon : IDisposable
 
     internal static async Task<JsonPipeClient?> ConnectHostAsync(string pipe, Action launch, CancellationToken cancel)
     {
-        // Keep the reuse window even on first login: Windows can still be preparing the session.
-        var existing = await JsonPipeClient.TryConnectAsync(pipe, 500, cancel).ConfigureAwait(false);
+        // Keep the reuse window when a host pipe already exists (a retained or still-starting host). Without one, a
+        // short probe is enough: waiting the full window only delays the first launch on a fresh sign-in.
+        int probeMs = PipeExists(pipe) ? 500 : 100;
+        var existing = await JsonPipeClient.TryConnectAsync(pipe, probeMs, cancel).ConfigureAwait(false);
         if (cancel.IsCancellationRequested)
         {
             existing?.Dispose();
             cancel.ThrowIfCancellationRequested();
         }
         if (existing is not null) return existing;
+        // A host may have created its pipe during the short probe; give it the full window before launching another.
+        if (probeMs < 500 && PipeExists(pipe))
+        {
+            existing = await JsonPipeClient.TryConnectAsync(pipe, 500, cancel).ConfigureAwait(false);
+            if (existing is not null) return existing;
+        }
         launch();
         return await ConnectSeatWithRetryAsync(pipe, TimeSpan.FromSeconds(90), cancel).ConfigureAwait(false);
+    }
+
+    /// <summary>Whether any server instance of the named pipe exists. Enumerates the pipe namespace without connecting.</summary>
+    internal static bool PipeExists(string pipe)
+    {
+        try
+        {
+            foreach (string path in Directory.EnumerateFiles(@"\\.\pipe\"))
+                if (string.Equals(Path.GetFileName(path), pipe, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+        catch { return true; } // Unknown: keep the conservative full reuse window.
     }
 
     private static async Task<JsonPipeClient?> ConnectSeatWithRetryAsync(string pipe, TimeSpan timeout, CancellationToken cancel)

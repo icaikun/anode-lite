@@ -13,6 +13,20 @@ internal sealed class DesktopTools
     public void InvalidateObservations() => _references.InvalidateObservations();
     public void InvalidateLease() => _references.Clear();
 
+    /// <summary>One worker request under the desktop gate, for seat_act steps.</summary>
+    public async Task<JsonObject> RunWorkerAsync(JsonObject request, CancellationToken cancel)
+    {
+        await _gate.WaitAsync(cancel).ConfigureAwait(false);
+        try { return await _worker(request, cancel).ConfigureAwait(false); }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>The private target of a public window ID; throws when unknown or expired.</summary>
+    public WindowTarget ResolveWindowId(string windowId) => _references.Window(windowId);
+
+    /// <summary>A public window ID for a verified target, reusing an existing one.</summary>
+    public string PublicWindowId(WindowTarget target) => _references.RememberWindow(target);
+
     public static string? ToolName(string op) => op switch
     {
         "desktop.windows" => "seat_windows", "desktop.observe" => "seat_observe",
@@ -169,7 +183,7 @@ internal sealed class DesktopTools
                             // UIA remains useful if RDP suppresses the display. Never open the parent viewer here.
                             var shot = ScreenCapture.Capture(
                                 args.Int("maxWidth") ?? 1280,
-                                args.Str("format") ?? "png",
+                                args.Str("format") ?? "jpeg",
                                 args.Int("quality") ?? 80);
                             result["screenshot"] = new JsonObject
                             {

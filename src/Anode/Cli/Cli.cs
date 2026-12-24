@@ -945,7 +945,7 @@ internal static partial class Cli
         Wrap(text, "    ", "Most tools match a command: seat_exec is exec. The others: "
             + "seat_observe = inspect, seat_screenshot = shot, seat_processes = ps, seat_kill_process = ps kill, "
             + "seat_stop = kill, seat_job = job and jobs, anode_guide = guide. "
-            + "seat_find, seat_read, seat_fill, seat_sequence and seat_drag are MCP-only.", "    ");
+            + "seat_find, seat_read, seat_fill, seat_sequence, seat_act and seat_drag are MCP-only.", "    ");
         text.Append("\n  Stopping a seat that has frozen\n");
         Wrap(text, "    ", "Press Ctrl+Alt+Shift+K anywhere, use the tray icon, or run `anode kill`. All three sign the "
             + "child session out, which force-closes everything in it.", "    ");
