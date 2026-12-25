@@ -9,7 +9,7 @@ A streamlined, high-throughput custom fork of [skulitom/Anode](https://github.co
    - `seat_find`: targeted control search (`role`, `automationId`, `nameContains`, `textContains`) without dumping the full UIA tree or taking a screenshot.
    - `seat_read`: live batch read of 1–20 previously observed controls without walking the tree or consuming the snapshot.
    - `seat_fill`: single-turn batch execution of 1–20 UIA actions (`set_value`, `toggle`, `select`, `invoke`, `set_range`) with pre-validation, readback verification, and immediate modal-dialog / readback-failure stop.
-   - `seat_observe`: adds optional `format: "jpeg" | "png"` and `quality` (keeps PNG default while enabling ~10–16× smaller JPEG layout scans).
+   - `seat_observe`: defaults to JPEG (`format: "jpeg" | "png"`, optional `quality`) for ~10–16× smaller layout scans; pass `format: "png"` for dense small text/OCR or `includeScreenshot: false` for pure UIA work.
 2. **Warm Reusable `DesktopWorker`**
    - Single lazy persistent worker process on a dedicated windowless **MTA** thread, isolated under an `ExecutionJobObject` (`KILL_ON_JOB_CLOSE`), with unified queue+execution deadlines, generation-bound timeout termination, streaming response size limits, continuous stderr draining, and rotation limits (200 requests / 60 s idle / 15 min lifetime / 256 MiB private memory).
    - `seat_window` remains on a one-shot worker to avoid any `AttachThreadInput` state contamination.
@@ -26,10 +26,12 @@ A streamlined, high-throughput custom fork of [skulitom/Anode](https://github.co
 5. **`seat_act`: one verified plan per task (fewest model round trips)**
    - 1–20 steps in one call: UIA `invoke` / `set_value` / `set_toggle` / `select` / `expand` / `collapse` / `focus`, input `click` / `type` / `key` / `scroll`, and waits `wait_window` / `wait_control` / `wait_pixels` / `wait_ms`.
    - Every target is re-resolved and proven unique when its step runs; a fixed foreground guard (moved only by an explicit `wait_window state=foreground`) blocks unexpected window switches and modal dialogs; control-bound `type` watches the locked control's RuntimeId with a UIA focus-changed listener and per-character checks so same-window focus jumps stop the next character; each step reports `verified` / `dispatched` / `effect_unknown` / `failed` / `not_started`, and nothing is ever replayed.
+   - `wait_control` supports optional structured assertions (`expect`: exact `name`, `value`, `enabled`, `toggleState`, `selected`, `expandState`, `focused`) and readback (`read`) evaluated against raw unclipped UIA values after proving target uniqueness, returning `actual` on both pass and `assertion_failed` (password controls refuse readback/assertions).
    - Returns the per-step trace, `windowsDiff`, the foreground window, optional `observeAfter` snapshot, and a JPEG when a plan stops early. Example: a 10-step Calculator task runs in about 1 s in one call instead of 15 calls.
    - The first launch in a fresh seat waits for the Explorer shell, so packaged apps no longer stick on their splash screen.
-6. **Trimmed Surface (`41 → 31` MCP Tools, `-8,130` LoC)**
-   - Removed unused subsystems from source, CLI, MCP, and NuGet dependencies: **Steam**, **Gamepad/ViGEm** (`Nefarius.ViGEm.Client`), **Remote Audio** (`NAudio.Wasapi`), **Android Emulator & Studio**, and built-in **`seat_browser`** (use headless Chrome DevTools MCP or Playwright for web automation).
+6. **Trimmed Surface (`41 → 31` MCP Tools, `-8,130` LoC) & Intentional Dual-MCP Architecture**
+   - Removed unused subsystems from source, CLI, MCP, and NuGet dependencies: **Steam**, **Gamepad/ViGEm** (`Nefarius.ViGEm.Client`), **Remote Audio** (`NAudio.Wasapi`), **Android Emulator & Studio**, and built-in **`seat_browser`**.
+   - Keeping CDP out of the Anode-Lite binary is deliberate: web/DOM tasks run through an external headless **Chrome DevTools MCP** server while Windows native apps run through Anode-Lite's `seat_act`. See [docs/BROWSER_DESKTOP_ROUTING.md](docs/BROWSER_DESKTOP_ROUTING.md) for the routing table, instance boundary, and dual-MCP setup example.
 
 ## Optional Startup Isolation Helper (`tools/console-only/ConsoleOnly.cs`)
 

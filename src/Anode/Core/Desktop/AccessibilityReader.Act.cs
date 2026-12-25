@@ -569,11 +569,134 @@ internal static partial class AccessibilityReader
         }
     }
 
+    private sealed record ControlReadout(bool Password, Dictionary<string, object> Raw, List<string> Unavailable);
+
+    private static ControlReadout ReadControlState(AutomationElement el, IReadOnlyCollection<string> fields)
+    {
+        var raw = new Dictionary<string, object>(StringComparer.Ordinal);
+        var unavailable = new List<string>();
+        // Use ignoreDefaultValue=true so NotSupported is never confused with false/empty string.
+        // Password check runs first; if IsPassword cannot be confirmed false, refuse all readback.
+        try
+        {
+            object pwVal = el.GetCurrentPropertyValue(AutomationElement.IsPasswordProperty, true);
+            if (pwVal is true) return new ControlReadout(true, raw, unavailable);
+            if (pwVal is not false)
+            {
+                unavailable.AddRange(fields);
+                return new ControlReadout(false, raw, unavailable);
+            }
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException)
+        {
+            unavailable.AddRange(fields);
+            return new ControlReadout(false, raw, unavailable);
+        }
+
+        foreach (string field in fields)
+        {
+            try
+            {
+                switch (field)
+                {
+                    case "name":
+                        if (el.GetCurrentPropertyValue(AutomationElement.NameProperty, true) is string name) raw[field] = name;
+                        else unavailable.Add(field);
+                        break;
+                    case "value":
+                        if (el.GetCurrentPropertyValue(ValuePattern.ValueProperty, true) is string val) raw[field] = val;
+                        else unavailable.Add(field);
+                        break;
+                    case "enabled":
+                        if (el.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty, true) is bool enabled) raw[field] = enabled;
+                        else unavailable.Add(field);
+                        break;
+                    case "toggleState":
+                        if (el.GetCurrentPropertyValue(TogglePattern.ToggleStateProperty, true) is ToggleState toggle) raw[field] = toggle.ToString();
+                        else unavailable.Add(field);
+                        break;
+                    case "selected":
+                        if (el.GetCurrentPropertyValue(SelectionItemPattern.IsSelectedProperty, true) is bool selected) raw[field] = selected;
+                        else unavailable.Add(field);
+                        break;
+                    case "expandState":
+                        if (el.GetCurrentPropertyValue(ExpandCollapsePattern.ExpandCollapseStateProperty, true) is ExpandCollapseState expand) raw[field] = expand.ToString();
+                        else unavailable.Add(field);
+                        break;
+                    case "focused":
+                        if (el.GetCurrentPropertyValue(AutomationElement.HasKeyboardFocusProperty, true) is bool focused) raw[field] = focused;
+                        else unavailable.Add(field);
+                        break;
+                    default:
+                        unavailable.Add(field);
+                        break;
+                }
+            }
+            catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException)
+            {
+                unavailable.Add(field);
+            }
+        }
+        return new ControlReadout(false, raw, unavailable);
+    }
+
+    internal static bool ExpectMatches(JsonObject expect, Dictionary<string, object> raw)
+    {
+        foreach (var (key, node) in expect)
+        {
+            if (!raw.TryGetValue(key, out var actual)) return false;
+            switch (key)
+            {
+                case "name":
+                case "value":
+                case "toggleState":
+                case "expandState":
+                    if (actual is not string actualStr || !string.Equals(actualStr, node?.GetValue<string>(), StringComparison.Ordinal))
+                        return false;
+                    break;
+                case "enabled":
+                case "selected":
+                case "focused":
+                    if (actual is not bool actualBool || actualBool != node?.GetValue<bool>())
+                        return false;
+                    break;
+                default:
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    internal static JsonObject ActualJson(Dictionary<string, object> raw, IEnumerable<string> fields)
+    {
+        const int MaxFieldChars = 1000;
+        var actual = new JsonObject();
+        bool truncated = false;
+        foreach (string field in fields)
+        {
+            if (!raw.TryGetValue(field, out var val)) continue;
+            if (val is string s)
+            {
+                if (s.Length > MaxFieldChars)
+                {
+                    actual[field] = s[..MaxFieldChars];
+                    truncated = true;
+                }
+                else actual[field] = s;
+            }
+            else if (val is bool b) actual[field] = b;
+        }
+        if (truncated) actual["truncated"] = true;
+        return actual;
+    }
+
     /// <summary>
-    /// Waits inside the worker for a control state: exists, missing, enabled or disabled. Pure polling with adaptive
-    /// backoff; "missing" needs a complete search, so a slow or failing provider never reads as the control having gone.
-    /// exists, enabled and disabled need the selector to match exactly one control (proven by a complete search), the
-    /// same uniqueness rule as actions. A look that began after the time limit does not count.
+    /// Waits inside the worker for a control state: exists, missing, enabled or disabled, with optional structured
+    /// readback (<c>read</c>) and exact assertions (<c>expect</c>). Pure polling with adaptive backoff; "missing" needs a
+    /// complete search, so a slow or failing provider never reads as the control having gone. exists, enabled and
+    /// disabled need the selector to match exactly one control (proven by a complete search), the same uniqueness rule
+    /// as actions. Assertions are evaluated against raw unclipped values (with NotSupported distinct from empty string)
+    /// after unique resolution; password controls refuse readback and assertions.
     /// </summary>
     public static JsonObject WaitControl(WindowTarget target, JsonObject request)
     {
@@ -581,47 +704,179 @@ internal static partial class AccessibilityReader
         if (selector.Empty) return ActFail("invalid_selector", "not_started", "The control selector is empty.");
         string state = request.Str("state") ?? "exists";
         int waitMs = Math.Clamp(request.Int("waitMs") ?? 10_000, 0, 25_000);
+        var expect = request.Obj("expect");
+        var readFields = new List<string>();
+        var fieldSet = new HashSet<string>(StringComparer.Ordinal);
+        if (request["read"] is JsonArray readArr)
+            foreach (var item in readArr)
+                if (item?.GetValue<string>() is { } f && fieldSet.Add(f)) readFields.Add(f);
+        if (expect is not null)
+            foreach (var (k, _) in expect)
+                if (fieldSet.Add(k)) readFields.Add(k);
+        if (state == "missing" && readFields.Count > 0)
+            return ActFail("invalid_step", "not_started", "expect and read cannot be used with state=missing.");
+
+        // Read enabled in the same ReadControlState call whenever state=enabled/disabled is combined with read/expect,
+        // so base-state verification and actual.enabled can never disagree within one poll.
+        bool needEnabledForState = state is "enabled" or "disabled";
+        var internalFields = new List<string>(readFields);
+        if (needEnabledForState && readFields.Count > 0 && !fieldSet.Contains("enabled")) internalFields.Add("enabled");
+
         int[] backoff = { 100, 150, 250 };
         var watch = Stopwatch.StartNew();
         int attempt = 0, lastCount = 0;
         bool lastComplete = false;
+        bool lastAssertionFailed = false;
+        bool hasPriorAttempt = false;
+        JsonObject? lastActual = null;
+        JsonObject? lastTarget = null;
+        List<string>? lastUnavailable = null;
+        bool ranOnce = false;
         while (true)
         {
+            long elapsed = watch.ElapsedMilliseconds;
+            if (ranOnce && elapsed >= waitMs) break;
+            ranOnce = true;
+
             IntPtr handle;
             try { handle = WindowAccess.Verify(target); }
             catch (InvalidOperationException ex) { return ActFail("window_closed", "failed", ex.Message); }
             var root = AutomationElement.FromHandle(handle);
-            int remainingMs = (int)Math.Max(1, waitMs - watch.ElapsedMilliseconds);
+            int remainingMs = (int)Math.Max(1, waitMs - elapsed);
             var resolution = Resolve(root, selector, 2, new Dictionary<int, int>(), Math.Min(ResolveMaxMs, remainingMs));
-            lastCount = resolution.Matches.Count;
-            lastComplete = resolution.Complete;
-            Match? unique = resolution.Matches.Count == 1 && resolution.Complete ? resolution.Matches[0] : null;
-            Match? hit = state switch
+            int curCount = resolution.Matches.Count;
+            bool curComplete = resolution.Complete;
+            bool curAssertionFailed = false;
+            JsonObject? curActual = null;
+            JsonObject? curTarget = null;
+            List<string>? curUnavailable = null;
+
+            Match? unique = curCount == 1 && curComplete ? resolution.Matches[0] : null;
+            bool satisfied;
+            if (state == "missing")
             {
-                "exists" => unique,
-                "enabled" or "disabled" => unique is not null && Enabled(unique) == (state == "enabled") ? unique : null,
-                _ => null
-            };
-            bool satisfied = state == "missing" ? resolution.Matches.Count == 0 && resolution.Complete : hit is not null;
+                satisfied = curCount == 0 && curComplete;
+            }
+            else if (unique is null)
+            {
+                satisfied = false;
+            }
+            else if (readFields.Count == 0)
+            {
+                satisfied = !needEnabledForState || Enabled(unique) == (state == "enabled");
+                curTarget = CandidateSummary(unique);
+            }
+            else
+            {
+                // Password check happens inside ReadControlState before any summary (which includes Name) is built.
+                var readout = ReadControlState(unique.Element, internalFields);
+                if (readout.Password)
+                {
+                    var pw = ActFail("password_control", "failed", "Password controls cannot be read back or asserted.");
+                    pw["waitedMs"] = watch.ElapsedMilliseconds;
+                    return pw;
+                }
+                curTarget = CandidateSummary(unique);
+                curActual = ActualJson(readout.Raw, readFields);
+                var requestedUnavailable = readout.Unavailable.Where(fieldSet.Contains).ToList();
+                if (needEnabledForState)
+                {
+                    if (!readout.Raw.TryGetValue("enabled", out var enObj) || enObj is not bool isEn)
+                    {
+                        curUnavailable = requestedUnavailable.Count > 0 ? requestedUnavailable : new List<string> { "enabled" };
+                        satisfied = false;
+                    }
+                    else if (isEn != (state == "enabled"))
+                    {
+                        satisfied = false;
+                    }
+                    else if (requestedUnavailable.Count > 0)
+                    {
+                        curUnavailable = requestedUnavailable;
+                        satisfied = false;
+                    }
+                    else if (expect is not null && !ExpectMatches(expect, readout.Raw))
+                    {
+                        curAssertionFailed = true;
+                        satisfied = false;
+                    }
+                    else satisfied = true;
+                }
+                else if (requestedUnavailable.Count > 0)
+                {
+                    curUnavailable = requestedUnavailable;
+                    satisfied = false;
+                }
+                else if (expect is not null && !ExpectMatches(expect, readout.Raw))
+                {
+                    curAssertionFailed = true;
+                    satisfied = false;
+                }
+                else satisfied = true;
+            }
+
             // Judge against completion time, so a slow search that finishes after waitMs never succeeds late.
             long finishedAt = watch.ElapsedMilliseconds;
             if (satisfied && finishedAt <= waitMs)
             {
-                var ok = ActOk("verified", hit is null ? null : CandidateSummary(hit));
+                var ok = ActOk("verified", curTarget);
                 ok["state"] = state;
                 ok["waitedMs"] = finishedAt;
+                if (curActual is not null) ok["actual"] = curActual;
                 return ok;
             }
-            long left = waitMs - finishedAt;
-            if (left <= 0)
+            // Do not let an overtime incomplete search overwrite prior valid failure evidence (such as assertion_failed + actual).
+            if (finishedAt <= waitMs || !hasPriorAttempt)
             {
-                var timeout = ActFail(state != "missing" && lastCount > 1 ? "ambiguous_target" : "condition_timeout", "failed",
-                    $"The control did not reach '{state}' within {waitMs} ms (last check: {lastCount} match(es), search {(lastComplete ? "complete" : "incomplete")}"
-                    + (state != "missing" ? "; the selector must match exactly one control)." : ")."));
-                timeout["waitedMs"] = watch.ElapsedMilliseconds;
-                return timeout;
+                hasPriorAttempt = true;
+                lastCount = curCount;
+                lastComplete = curComplete;
+                lastTarget = curTarget;
+                lastActual = curActual;
+                lastUnavailable = curUnavailable;
+                lastAssertionFailed = curAssertionFailed;
             }
-            Thread.Sleep((int)Math.Min(left, backoff[Math.Min(attempt++, backoff.Length - 1)]));
+            long left = waitMs - finishedAt;
+            if (left <= 0) break;
+            int sleepMs = (int)Math.Min(left, backoff[Math.Min(attempt++, backoff.Length - 1)]);
+            Thread.Sleep(sleepMs);
+            if (sleepMs >= left) break;
         }
+
+        long finalMs = watch.ElapsedMilliseconds;
+        string reason;
+        string message;
+        if (state != "missing" && lastCount > 1)
+        {
+            reason = "ambiguous_target";
+            message = $"The control selector matched {lastCount} controls within {waitMs} ms; narrow it to a single control.";
+        }
+        else if (state != "missing" && lastCount == 1 && !lastComplete)
+        {
+            reason = "target_unproven";
+            message = $"One match was found within {waitMs} ms, but the search did not complete, so uniqueness was not proven.";
+        }
+        else if (lastUnavailable is { Count: > 0 })
+        {
+            reason = "readback_unavailable";
+            message = $"The control was found, but required field(s) ({string.Join(", ", lastUnavailable)}) could not be read within {waitMs} ms.";
+        }
+        else if (lastAssertionFailed)
+        {
+            reason = "assertion_failed";
+            message = $"The control was found within {waitMs} ms, but its state did not match expect.";
+        }
+        else
+        {
+            reason = "condition_timeout";
+            message = $"The control did not reach '{state}' within {waitMs} ms (last check: {lastCount} match(es), search {(lastComplete ? "complete" : "incomplete")}"
+                + (state != "missing" ? "; the selector must match exactly one control)." : ").");
+        }
+        var failed = ActFail(reason, "failed", message, lastTarget);
+        failed["waitedMs"] = finalMs;
+        if (lastActual is not null && lastActual.Count > 0) failed["actual"] = lastActual;
+        if (lastUnavailable is { Count: > 0 })
+            failed["unavailableFields"] = new JsonArray(lastUnavailable.Select(f => (JsonNode)JsonValue.Create(f)!).ToArray());
+        return failed;
     }
 }

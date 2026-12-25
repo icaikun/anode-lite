@@ -1,4 +1,6 @@
-# <img src="assets/anode.svg" width="36" height="36" alt=""> Anode — background computer use on Windows for Claude Code and Codex
+# <img src="assets/anode.svg" width="36" height="36" alt=""> Anode-Lite — background Windows desktop automation for Claude Code and Codex
+
+> **Anode-Lite fork note:** This repository is a streamlined Windows-desktop-focused fork of [skulitom/Anode](https://github.com/skulitom/Anode) (v0.11.5, MIT License). It adds `seat_act` (1–20 verified UIA/input/wait steps with structured `wait_control` assertions and readback in one call), native per-PID process facts, warm worker reuse, and removes built-in Steam/Gamepad/Audio/Android/`seat_browser` subsystems (`41 → 31` MCP tools). See [ANODE_LITE.md](ANODE_LITE.md) for the summary and [docs/BROWSER_DESKTOP_ROUTING.md](docs/BROWSER_DESKTOP_ROUTING.md) for pairing Anode-Lite with an external headless Chrome DevTools MCP server.
 
 <!-- mcp-name: io.github.skulitom/anode -->
 
@@ -95,23 +97,14 @@ See [Install](#install) for custom locations and offline installs, or
 
 - **Develop and test apps:** run builds and local servers, collect command output, inspect native
   controls, test browser forms and capture screenshots in the background desktop.
-- **Give an agent a desktop:** 41 MCP tools for guidance, screenshots, audio, mouse/keyboard input, accessibility,
-  UI waits, display changes, Android emulators, application launches and cancellable command jobs.
+- **Give an agent a Windows desktop (Anode-Lite):** 31 MCP tools for guidance, `seat_act` verified multi-step plans (with `wait_control` assertions/readback and per-character UIA focus watch), screenshots, mouse/keyboard input, accessibility (`seat_observe`/`seat_find`/`seat_read`/`seat_fill`), UI waits, display changes, application launches and cancellable command jobs. *(Upstream Anode's 41-tool surface also included Steam, ViGEm gamepad, remote audio, Android emulators, and built-in `seat_browser`, which are removed in Anode-Lite; see [ANODE_LITE.md](ANODE_LITE.md) and [docs/BROWSER_DESKTOP_ROUTING.md](docs/BROWSER_DESKTOP_ROUTING.md).)*
 - **Watch or stop it:** `anode show` opens the viewer and `anode hide` closes it. **Ctrl+Alt+Shift+K**
   or `anode kill` signs the seat out and closes every application in it, including unsaved work.
-- **Automate games:** optional virtual Xbox 360 controller support through ViGEmBus, kept inside the
-  seat with HidHide so you can play your own games meanwhile.
 - **Coordinate several agents:** exclusive desktop leases and command jobs scoped to each agent.
   Agents share one seat and take turns; see [multiple agents](docs/MULTI-AGENT.md).
-- **Listen and play sound:** with `--audio`, set when Anode starts, agents can record what plays in the
-  seat, such as a browser or a game, and play short 16-bit PCM WAV clips. This also sends seat sound to your speakers. See [audio](docs/AUDIO.md).
 - **Test other displays:** agents change the seat's resolution and Windows scaling while its apps
   keep running, from 640x480 to 8192x8192, portrait included, at Windows' scaling steps from 100% to
   500%; Anode restores the startup display when they finish and reports what Windows actually applied. See [test other displays](docs/DISPLAYS.md).
-- **Test Android apps and use web consoles:** agents boot your AVDs read-only on an emulator in the
-  seat, drive them through adb, open Android Studio there on its own profile, and open web consoles
-  such as Google Play Console in a seat browser profile you sign in to (sites may ask you to sign in again). See
-  [Android apps and web consoles](docs/ANDROID.md).
 
 **In use:** [haltere](https://github.com/skulitom/haltere), the author's research project in which a fruit-fly
 connectome flies an FPV drone in a racing simulator, runs the game, its capture and its virtual gamepad in Anode's

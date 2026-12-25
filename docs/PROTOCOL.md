@@ -327,12 +327,15 @@ gives a bridged game that name, with `SteamAppId`, `SteamGameId` and `SteamOverl
 the conversation uses handles Steam duplicates into the game, which works across sessions for the
 same user. The links last as long as the seat host.
 
+> **Anode-Lite note:** `steam.*`, `gamepad.*`, `audio.*`, `android.*`, and `browser.open` (`seat_browser`) are removed in Anode-Lite (`31` MCP tools; see [ANODE_LITE.md](../ANODE_LITE.md) and [BROWSER_DESKTOP_ROUTING.md](BROWSER_DESKTOP_ROUTING.md)). For web tasks use an external Chrome DevTools MCP server, or launch a browser in the seat with an explicit `--user-data-dir`. The sections below retain upstream v0.11.5 protocol notes for reference.
+
 `run` also refuses direct `steam.exe`/`steam` commands and `steam://` URLs when Steam is running
 outside the seat, because they would start a second client that takes Steam over. It refuses Chrome
 and Edge without `--user-data-dir`, and http(s) links when one of them is the default browser, while
-that browser runs outside the seat, whose profile lock would stop it; use `browser.open`. It always
+that browser runs outside the seat, whose profile lock would stop it (in Anode-Lite, pass an explicit
+isolated `--user-data-dir` or use an external Chrome DevTools MCP server). It always
 refuses Android Studio's launchers (`studio64.exe`, `studio.exe`, `studio.bat`), which would share the
-user's settings with any Studio on the desktop; use `android.studio`. This check does
+user's settings with any Studio on the desktop. This check does
 not inspect shortcuts or wrapper scripts. Other applications may also reuse an existing instance in another
 session; a `run` response confirms where the launch originated, not where every resulting window
 will appear.
@@ -343,7 +346,7 @@ and the start carries on: Windows may be showing a prompt in the seat, such as "
 Warning" for a downloaded file, which the input tools can answer. Don't send `run` again; the
 program starts once the prompt is answered.
 
-### Android and browsers
+### Android and browsers (removed in Anode-Lite)
 
 | `op` | Arguments | Result |
 | --- | --- | --- |
@@ -443,7 +446,7 @@ except `anode_guide` maps to exactly one `op`, so there is no second implementat
 | `android_status` | `android.status` | `android_emulator` | `android.emulator` |
 | `android_studio` | `android.studio` | | |
 
-There are 41 tools. MCP assigns an agent ID (or uses `ANODE_AGENT_ID` from its environment),
+There are 41 tools in upstream Anode (31 in Anode-Lite: `seat_act`, `seat_find`, `seat_read`, `seat_fill`, and `seat_sequence` are added, while Steam, Gamepad, Audio, Android, and `seat_browser` are removed). MCP assigns an agent ID (or uses `ANODE_AGENT_ID` from its environment),
 remembers the token returned by `seat_lease` acquire or renew, and supplies both on desktop calls.
 `anode_guide` returns the embedded operating guide without a daemon, setup or waiting behind long
 tool calls.

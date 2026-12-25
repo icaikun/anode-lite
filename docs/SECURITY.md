@@ -140,10 +140,7 @@ Read this list before you point an agent at it.
   links two names in the seat's own object namespace to that client's handshake objects; nothing
   outside the seat resolves differently, and the links end with the seat host. When Steam is not
   running, Anode starts it on your desktop, minimized.
-- **Sites you sign in to in the seat browser.** `seat_browser` and `anode browser` keep a Chrome or
-  Edge profile for the seat (`%LOCALAPPDATA%\AnodeChrome`, `AnodeEdge`) that persists between seats.
-  Any agent that holds the desktop lease can use the sites signed in there, as you, until you sign out
-  or delete the folder. Sign in only to what agents should act on.
+- **Sites you sign in to in a seat browser.** *(Upstream note: built-in `seat_browser` is removed in Anode-Lite; see [BROWSER_DESKTOP_ROUTING.md](BROWSER_DESKTOP_ROUTING.md).)* Any dedicated browser profile you create inside the seat (for example via `--user-data-dir`) persists between seats, so sign in only to what agents should act on.
 - **adb and Android devices.** One adb server serves every session. Anode's Android tools act only on
   emulators running in the seat, but a program in the seat, or an agent's own shell, can run adb
   against any device, including a phone on USB.

@@ -233,6 +233,8 @@ internal static partial class SeatHost
             if (result["target"] is JsonObject t) evidence["target"] = t.DeepClone();
             if (result["candidates"] is JsonArray c) evidence["candidates"] = c.DeepClone();
             if (result["readbackLength"] is { } len) evidence["readbackLength"] = len.DeepClone();
+            if (result["actual"] is JsonObject actual) evidence["actual"] = actual.DeepClone();
+            if (result["unavailableFields"] is JsonArray unavail) evidence["unavailableFields"] = unavail.DeepClone();
             throw new ActStop(result.Str("reason") ?? "step_failed", result.Str("effect") ?? "failed", result.Str("error") ?? "The step failed.", evidence);
         }
 
@@ -571,18 +573,23 @@ internal static partial class SeatHost
                         int requested = step.Int("timeoutMs") ?? 10_000;
                         int limit = Math.Min(requested, Remaining() - 300);
                         if (limit <= 0) throw new ActStop("budget_exceeded", "not_started", "No budget was left for wait_control.");
-                        var result = await Worker(new JsonObject
+                        var waitReq = new JsonObject
                         {
                             ["op"] = "act_wait_control", ["target"] = window.Target.ToJson(), ["control"] = step.Obj("control")!.DeepClone(),
                             ["state"] = step.Str("state") ?? "exists", ["waitMs"] = limit
-                        }, limit + 3_000).ConfigureAwait(false);
-                        if (result.Bool("ok") != true && result.Str("reason") == "condition_timeout" && limit < requested)
+                        };
+                        if (step.Obj("expect") is { } expect) waitReq["expect"] = expect.DeepClone();
+                        if (step["read"] is JsonArray read) waitReq["read"] = read.DeepClone();
+                        var result = await Worker(waitReq, limit + 3_000).ConfigureAwait(false);
+                        if (result.Bool("ok") != true && limit < requested
+                            && result.Str("reason") is "condition_timeout" or "assertion_failed" or "readback_unavailable" or "ambiguous_target" or "target_unproven")
                             result["reason"] = "budget_exceeded";
                         result = WorkerOutcome(result);
                         if (Remaining() <= 0) throw new ActStop("budget_exceeded", "failed", "The control condition was met only after the plan's budget ran out.");
                         entry["effect"] = "verified";
                         entry["waitedMs"] = result["waitedMs"]?.DeepClone();
                         if (result["target"] is JsonObject t) entry["target"] = t.DeepClone();
+                        if (result["actual"] is JsonObject a) entry["actual"] = a.DeepClone();
                         lastCondition = $"wait_control {step.Str("state") ?? "exists"}";
                         break;
                     }

@@ -16,7 +16,7 @@ internal static partial class Tools
         ["key"] = new[] { "keys", "holdMs", "window", "control" },
         ["scroll"] = new[] { "amount", "horizontal" },
         ["wait_window"] = new[] { "window", "state", "timeoutMs", "bind" },
-        ["wait_control"] = new[] { "window", "control", "state", "timeoutMs" },
+        ["wait_control"] = new[] { "window", "control", "state", "expect", "read", "timeoutMs" },
         ["wait_pixels"] = new[] { "mode", "region", "quietMs", "timeoutMs" },
         ["wait_ms"] = new[] { "ms" }
     };
@@ -123,12 +123,40 @@ internal static partial class Tools
                     if (step.Str("state") is not ("appear" or "disappear" or "foreground")) return $"{path}.state must be appear, disappear or foreground.";
                     break;
                 case "wait_control":
+                {
                     if (WindowSelectorProblem(step.Obj("window"), path + ".window") is { } wc) return wc;
                     if (ControlSelectorProblem(step.Obj("control"), path + ".control") is { } cc) return cc;
-                    if (step.Str("state") is not ("exists" or "missing" or "enabled" or "disabled")) return $"{path}.state must be exists, missing, enabled or disabled.";
-                    if (step.Str("state") == "missing" && step.Obj("control")!.Str("textContains") is not null)
+                    string wcState = step.Str("state") ?? "";
+                    if (wcState is not ("exists" or "missing" or "enabled" or "disabled")) return $"{path}.state must be exists, missing, enabled or disabled.";
+                    if (wcState == "missing" && step.Obj("control")!.Str("textContains") is not null)
                         return $"{path}: missing needs a stable selector without textContains; bounded text cannot prove absence.";
+                    var expect = step.Obj("expect");
+                    var read = step["read"] as JsonArray;
+                    if (wcState == "missing" && (expect is not null || read is not null))
+                        return $"{path}: expect and read cannot be used with state=missing.";
+                    if (expect is not null)
+                    {
+                        if (expect.Count == 0) return $"{path}.expect requires at least one field.";
+                        foreach (string sKey in new[] { "name", "value" })
+                            if (expect.Str(sKey) is { Length: > 16_000 }) return $"{path}.expect.{sKey} is limited to 16000 characters.";
+                        if (expect.Bool("enabled") is bool expEnabled)
+                        {
+                            if (wcState == "enabled" && !expEnabled) return $"{path}: state=enabled contradicts expect.enabled=false.";
+                            if (wcState == "disabled" && expEnabled) return $"{path}: state=disabled contradicts expect.enabled=true.";
+                        }
+                    }
+                    if (read is not null)
+                    {
+                        if (read.Count is 0 or > 7) return $"{path}.read requires 1-7 field names.";
+                        var seenFields = new HashSet<string>(StringComparer.Ordinal);
+                        foreach (var item in read)
+                        {
+                            string field = item!.GetValue<string>();
+                            if (!seenFields.Add(field)) return $"{path}.read contains duplicate field '{field}'.";
+                        }
+                    }
                     break;
+                }
                 case "wait_pixels":
                 {
                     // A settling wait lasts at least its quiet period.

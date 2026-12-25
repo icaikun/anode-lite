@@ -639,7 +639,12 @@ internal static class DesktopChecks
             new JsonObject { ["action"] = "wait_window", ["window"] = new JsonObject { ["titleContains"] = "Save As" }, ["state"] = "foreground", ["timeoutMs"] = 5000 },
             new JsonObject { ["action"] = "set_value", ["window"] = new JsonObject { ["titleContains"] = "Save As" }, ["control"] = Ctl("FileName"), ["value"] = "a.txt" },
             new JsonObject { ["action"] = "key", ["keys"] = "enter" },
-            new JsonObject { ["action"] = "wait_control", ["window"] = Win("notepad"), ["control"] = Ctl("Status"), ["state"] = "exists" },
+            new JsonObject
+            {
+                ["action"] = "wait_control", ["window"] = Win("notepad"), ["control"] = Ctl("Status"), ["state"] = "exists",
+                ["expect"] = new JsonObject { ["name"] = "Saved", ["enabled"] = true },
+                ["read"] = new JsonArray("name", "value", "enabled")
+            },
             new JsonObject { ["action"] = "wait_pixels", ["mode"] = "change_then_stable", ["region"] = new JsonObject { ["x"] = 0, ["y"] = 0, ["width"] = 100, ["height"] = 100 } },
             new JsonObject { ["action"] = "click", ["window"] = Win("notepad"), ["control"] = Ctl("Close") },
             new JsonObject { ["action"] = "set_toggle", ["window"] = Win("notepad"), ["control"] = Ctl("WordWrap"), ["on"] = true });
@@ -662,11 +667,30 @@ internal static class DesktopChecks
             (new JsonObject { ["budgetMs"] = 5000, ["steps"] = new JsonArray(new JsonObject { ["action"] = "type", ["text"] = new string('a', 400), ["perCharMs"] = 100 }) }, "typing that cannot fit its budget"),
             (Plan(new JsonObject { ["action"] = "type", ["text"] = "a\tb", ["window"] = Win("notepad"), ["control"] = Ctl("A") }), "control-bound text with a Tab"),
             (Plan(new JsonObject { ["action"] = "wait_pixels", ["mode"] = "stable", ["quietMs"] = 3000, ["timeoutMs"] = 1000 }), "a quiet period longer than its timeout"),
-            (new JsonObject { ["budgetMs"] = 1000, ["steps"] = new JsonArray(new JsonObject { ["action"] = "wait_ms", ["ms"] = 600 }, new JsonObject { ["action"] = "wait_pixels", ["quietMs"] = 500 }) }, "a settling wait that cannot fit its budget")
+            (new JsonObject { ["budgetMs"] = 1000, ["steps"] = new JsonArray(new JsonObject { ["action"] = "wait_ms", ["ms"] = 600 }, new JsonObject { ["action"] = "wait_pixels", ["quietMs"] = 500 }) }, "a settling wait that cannot fit its budget"),
+            (Plan(new JsonObject { ["action"] = "wait_control", ["window"] = Win("notepad"), ["control"] = Ctl("A"), ["state"] = "missing", ["expect"] = new JsonObject { ["name"] = "x" } }), "wait_control missing with expect"),
+            (Plan(new JsonObject { ["action"] = "wait_control", ["window"] = Win("notepad"), ["control"] = Ctl("A"), ["state"] = "missing", ["read"] = new JsonArray("name") }), "wait_control missing with read"),
+            (Plan(new JsonObject { ["action"] = "wait_control", ["window"] = Win("notepad"), ["control"] = Ctl("A"), ["state"] = "exists", ["expect"] = new JsonObject() }), "wait_control with empty expect"),
+            (Plan(new JsonObject { ["action"] = "wait_control", ["window"] = Win("notepad"), ["control"] = Ctl("A"), ["state"] = "enabled", ["expect"] = new JsonObject { ["enabled"] = false } }), "wait_control enabled contradicting expect.enabled=false"),
+            (Plan(new JsonObject { ["action"] = "wait_control", ["window"] = Win("notepad"), ["control"] = Ctl("A"), ["state"] = "disabled", ["expect"] = new JsonObject { ["enabled"] = true } }), "wait_control disabled contradicting expect.enabled=true"),
+            (Plan(new JsonObject { ["action"] = "wait_control", ["window"] = Win("notepad"), ["control"] = Ctl("A"), ["state"] = "exists", ["read"] = new JsonArray("name", "name") }), "wait_control with duplicate read fields"),
+            (Plan(new JsonObject { ["action"] = "wait_control", ["window"] = Win("notepad"), ["control"] = Ctl("A"), ["state"] = "exists", ["expect"] = new JsonObject { ["toggleState"] = "Yes" } }), "wait_control with invalid toggleState")
         };
         foreach (var (plan, why) in invalid)
             Require(Tools.ValidateArguments("seat_act", plan) is not null, $"seat_act accepted {why}.");
-        return $"1 valid 8-step plan accepted; {invalid.Length} invalid plans refused before any step";
+
+        // Exact assertion semantics: empty string matches "", missing/unavailable fails, and >1000-char values compare unclipped while ActualJson clips.
+        var emptyRaw = new Dictionary<string, object>(StringComparer.Ordinal) { ["value"] = "" };
+        Require(AccessibilityReader.ExpectMatches(new JsonObject { ["value"] = "" }, emptyRaw), "Empty value failed to match expect.value=''.");
+        Require(!AccessibilityReader.ExpectMatches(new JsonObject { ["name"] = "" }, emptyRaw), "Unavailable name matched expect.name=''.");
+        string longVal = new string('x', 1200) + "TAIL";
+        var longRaw = new Dictionary<string, object>(StringComparer.Ordinal) { ["value"] = longVal, ["enabled"] = true };
+        Require(AccessibilityReader.ExpectMatches(new JsonObject { ["value"] = longVal, ["enabled"] = true }, longRaw), "Long unclipped value did not match.");
+        Require(!AccessibilityReader.ExpectMatches(new JsonObject { ["value"] = new string('x', 1200) + "DIFF" }, longRaw), "Long value tail mismatch was ignored.");
+        var clipped = AccessibilityReader.ActualJson(longRaw, new[] { "value", "enabled" });
+        Require(clipped.Str("value")?.Length == 1000 && clipped.Bool("truncated") == true && clipped.Bool("enabled") == true, "ActualJson did not clip long value with truncated=true.");
+
+        return $"1 valid 8-step plan accepted; {invalid.Length} invalid plans refused; exact empty/long/unavailable assertion semantics verified";
     }
 
     public static async Task<string> WorkerWarmReuse()

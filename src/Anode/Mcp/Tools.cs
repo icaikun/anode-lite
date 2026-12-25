@@ -504,6 +504,31 @@ internal static partial class Tools
                     ["description"] = "wait_window: appear, disappear or foreground. wait_control: exists, missing, enabled or disabled.",
                     ["enum"] = new JsonArray("appear", "disappear", "foreground", "exists", "missing", "enabled", "disabled")
                 },
+                ["expect"] = new JsonObject
+                {
+                    ["type"] = "object", ["additionalProperties"] = false,
+                    ["description"] = "wait_control: exact assertions on the uniquely matched control (AND; implies reading those fields; not allowed with state=missing).",
+                    ["properties"] = new JsonObject
+                    {
+                        ["name"] = Str("Exact accessible name (0-16000 chars)."),
+                        ["value"] = Str("Exact ValuePattern.Value (0-16000 chars)."),
+                        ["enabled"] = Bool("Expected enabled state."),
+                        ["toggleState"] = new JsonObject { ["type"] = "string", ["description"] = "Expected ToggleState.", ["enum"] = new JsonArray("On", "Off", "Indeterminate") },
+                        ["selected"] = Bool("Expected SelectionItemPattern.IsSelected state."),
+                        ["expandState"] = new JsonObject { ["type"] = "string", ["description"] = "Expected ExpandCollapseState.", ["enum"] = new JsonArray("Collapsed", "Expanded", "PartiallyExpanded", "LeafNode") },
+                        ["focused"] = Bool("Expected keyboard focus state.")
+                    }
+                },
+                ["read"] = new JsonObject
+                {
+                    ["type"] = "array",
+                    ["description"] = "wait_control: state fields to read back into step.actual (not allowed with state=missing).",
+                    ["items"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["enum"] = new JsonArray("name", "value", "enabled", "toggleState", "selected", "expandState", "focused")
+                    }
+                },
                 ["bind"] = Bool("wait_window: make the matched foreground window the new baseline. Default true."),
                 ["timeoutMs"] = Int("Wait limit in ms. Default 10000 (wait_pixels 5000).", 100, 20000),
                 ["mode"] = new JsonObject

@@ -168,8 +168,14 @@ desktop and know the selectors, put the whole flow into one `seat_act` plan inst
 - The foreground window at plan start is the baseline. Any window the plan opens or switches to (a dialog, a focus step on
   another window, a click that brings one forward) must be awaited with `wait_window` `state: "foreground"` before the next
   step; otherwise the plan stops with `window_changed`. Expected dialogs therefore always appear in the plan explicitly.
-- Prefer waits on real conditions (`wait_control`, `wait_window`) over `wait_ms`. A plan has no launch step: start the app
-  with `seat_run` first, then make the plan's first step a `wait_window` (`state: "foreground"`) for its window.
+- Prefer waits on real conditions (`wait_control`, `wait_window`) over `wait_ms`. Use `wait_control` with `expect`
+  (exact `name`, `value`, `enabled`, `toggleState`, `selected`, `expandState`, `focused`) and `read` to verify business
+  outcomes and bring back `actual` values in the same call instead of relying on `wait_pixels` alone. A plan has no
+  launch step: start the app with `seat_run` first, then make the plan's first step a `wait_window` (`state: "foreground"`)
+  for its window.
+- For web/DOM tasks that do not need a Windows desktop dialog, route to an external headless Chrome DevTools MCP server
+  rather than driving a browser inside the seat; note that an external headless browser is a separate instance from any
+  browser started inside the seat.
 - Every non-wait step needs a foreground window to guard against; a plan of actions with nothing in front stops with
   `no_foreground_window`. Text bound to a control (`type` with window+control) cannot contain Tab or line breaks; its
   resolved control RuntimeId is watched by a UIA focus-changed listener and checked before every character (stopping with
